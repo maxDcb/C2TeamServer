@@ -13,9 +13,9 @@ from .validation import validate_tool_arguments
 
 
 def _terminal():
-    # TerminalPanel owns the local generator registry. Import only when needed:
-    # loading its module configuration may import third-party generator packages.
+    # Load local generators only when a generation tool is used.
     from ... import TerminalPanel
+    TerminalPanel.load_local_modules()
     return TerminalPanel
 
 

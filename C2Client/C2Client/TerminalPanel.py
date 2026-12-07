@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 from threading import Lock
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 from PyQt6.QtCore import Qt, QEvent, QThread, QTimer, pyqtSignal, QObject
 from PyQt6.QtGui import QShortcut, QTextCursor, QTextDocument
@@ -35,7 +36,7 @@ from .operations import TeamServerOperations
 from .panel_style import apply_dark_panel_style
 from .TerminalModules.Batcave import batcave
 
-from git import Repo 
+from .module_discovery import DiscoveryRequest, ModuleDiscoveryService
 
 logger = logging.getLogger(__name__)
 _activeWorkerThreads = set()
@@ -53,114 +54,35 @@ def _keepWorkerThreadAlive(thread, worker):
     thread.finished.connect(lambda: _activeWorkerThreads.discard(pair))
 
 
-#
-# Dropper modules
-#
-configuredDropperModulesDir = env_path("C2_DROPPER_MODULES_DIR")
-configuredDropperModulesPath = env_path("C2_DROPPER_MODULES_CONF")
-defaultDropperModulesDir = os.path.join(os.path.dirname(__file__), 'DropperModules')
-defaultDropperModulesPath = os.path.join(os.path.dirname(__file__), 'DropperModules.conf')
-
-dropperModulesDir = str(configuredDropperModulesDir) if configuredDropperModulesDir else defaultDropperModulesDir
-DropperModulesPath = str(configuredDropperModulesPath) if configuredDropperModulesPath else defaultDropperModulesPath
-
-if not os.path.exists(dropperModulesDir):
-    os.makedirs(dropperModulesDir)
-
-with open(DropperModulesPath, "r") as file:
-    repositories = file.readlines()
-
 DropperModules = []
-for repo in repositories:
-    repo = repo.strip()
-    repoName = repo.split('/')[-1].replace('.git', '')
-    repoPath = os.path.join(dropperModulesDir, repoName)
-
-    if not os.path.exists(repoPath):
-        logger.info("Cloning %s in %s.", repoName, repoPath)
-        try:
-            Repo.clone_from(repo, repoPath)
-        except Exception as exc:
-            logger.warning(
-                "Failed to clone %s: %s",
-                repoName,
-                exc,
-                exc_info=logger.isEnabledFor(logging.DEBUG),
-            )
-    else:
-        logger.debug("Repository %s already exists in %s.", repoName, dropperModulesDir)
-
-for moduleName in os.listdir(dropperModulesDir):
-    modulePath = os.path.join(dropperModulesDir, moduleName)
-    
-    if os.path.isdir(modulePath):
-        if os.path.exists(modulePath):
-            sys.path.insert(1, modulePath)
-            try:
-                # Dynamically import the module
-                importedModule = __import__(moduleName)
-                DropperModules.append(importedModule)
-                logger.debug("Imported dropper module %s", moduleName)
-            except ImportError as exc:
-                logger.warning(
-                    "Failed to import dropper module %s: %s",
-                    moduleName,
-                    exc,
-                    exc_info=logger.isEnabledFor(logging.DEBUG),
-                )
-
-configuredShellCodeModulesDir = env_path("C2_SHELLCODE_MODULES_DIR")
-configuredShellCodeModulesPath = env_path("C2_SHELLCODE_MODULES_CONF")
-defaultShellCodeModulesDir = os.path.join(os.path.dirname(__file__), 'ShellCodeModules')
-defaultShellCodeModulesPath = os.path.join(os.path.dirname(__file__), 'ShellCodeModules.conf')
-
-shellCodeModulesDir = str(configuredShellCodeModulesDir) if configuredShellCodeModulesDir else defaultShellCodeModulesDir
-ShellCodeModulesPath = str(configuredShellCodeModulesPath) if configuredShellCodeModulesPath else defaultShellCodeModulesPath
-
-if not os.path.exists(shellCodeModulesDir):
-    os.makedirs(shellCodeModulesDir)
-
-with open(ShellCodeModulesPath, "r") as file:
-    repositories = file.readlines()
-
 ShellCodeModules = []
-for repo in repositories:
-    repo = repo.strip()
-    repoName = repo.split('/')[-1].replace('.git', '')
-    repoPath = os.path.join(shellCodeModulesDir, repoName)
+_localModulesLoaded = False
+_localModulesLock = Lock()
 
-    if not os.path.exists(repoPath):
-        logger.info("Cloning %s in %s.", repoName, repoPath)
-        try:
-            Repo.clone_from(repo, repoPath)
-        except Exception as exc:
-            logger.warning(
-                "Failed to clone %s: %s",
-                repoName,
-                exc,
-                exc_info=logger.isEnabledFor(logging.DEBUG),
-            )
-    else:
-        logger.debug("Repository %s already exists in %s.", repoName, shellCodeModulesDir)
 
-for moduleName in os.listdir(shellCodeModulesDir):
-    modulePath = os.path.join(shellCodeModulesDir, moduleName)
-    
-    if os.path.isdir(modulePath):
-        if os.path.exists(modulePath):
-            sys.path.insert(1, modulePath)
-            try:
-                # Dynamically import the module
-                importedModule = __import__(moduleName)
-                ShellCodeModules.append(importedModule)
-                logger.debug("Imported shellcode module %s", moduleName)
-            except ImportError as exc:
-                logger.warning(
-                    "Failed to import shellcode module %s: %s",
-                    moduleName,
-                    exc,
-                    exc_info=logger.isEnabledFor(logging.DEBUG),
-                )
+def load_local_modules(*, force=False):
+    """Explicitly populate the registries used by the terminal and assistant."""
+    global DropperModules, ShellCodeModules, _localModulesLoaded
+    with _localModulesLock:
+        if _localModulesLoaded and not force:
+            return
+        service = ModuleDiscoveryService()
+        root = os.path.dirname(__file__)
+        for directory_key, configuration_key, default_dir, default_conf, registry in (
+            ("C2_DROPPER_MODULES_DIR", "C2_DROPPER_MODULES_CONF", "DropperModules", "DropperModules.conf", "dropper"),
+            ("C2_SHELLCODE_MODULES_DIR", "C2_SHELLCODE_MODULES_CONF", "ShellCodeModules", "ShellCodeModules.conf", "shellcode"),
+        ):
+            directory = env_path(directory_key) or Path(root) / default_dir
+            configuration = env_path(configuration_key) or Path(root) / default_conf
+            result = service.discover(DiscoveryRequest(directory, configuration))
+            for error in result.errors:
+                logger.warning("Local %s module discovery %s (%s): %s",
+                               registry, error.kind.value, error.source, error.message)
+            if registry == "dropper":
+                DropperModules = list(result.modules)
+            else:
+                ShellCodeModules = list(result.modules)
+        _localModulesLoaded = True
 
 
 #
@@ -843,6 +765,7 @@ class Terminal(QWidget):
 
     def __init__(self, parent, grpcClient):
         super().__init__(parent)
+        load_local_modules()
         apply_dark_panel_style(self)
         self.layout = QVBoxLayout(self)
         self.layout.setContentsMargins(0, 0, 0, 0)
