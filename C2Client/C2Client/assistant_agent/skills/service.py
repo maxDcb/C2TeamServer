@@ -477,6 +477,10 @@ class C2SkillService:
             else:
                 validation_warnings.append("The model response was not a report object; its original text is shown below.")
         analysis_status = "available" if isinstance(output, dict) else "raw" if raw_output else "unavailable"
+        agent_outcome = getattr(result, "outcome", None)
+        agent_incomplete = result is None or result.status != "completed" or agent_outcome in {
+            "partial_result", "inconclusive", "needs_input", "failed",
+        }
         observations = []
         if isinstance(output, dict):
             reported_observations = output.get("observations", [])
@@ -505,7 +509,7 @@ class C2SkillService:
             stored_size = len(base64.b64decode(step["output_base64"]))
             if stored_size < step["output_size"]:
                 incomplete_outputs.append((step["command_name"], stored_size, step["output_size"]))
-        partial = bool(missing_completion) or run["manual_uncertainty"] or any(
+        partial = agent_incomplete or bool(missing_completion) or run["manual_uncertainty"] or any(
             step["purpose"] == "command" and step["state"] != "succeeded" for step in run["steps"]
         ) or bool(incomplete_outputs) or analysis_status == "unavailable"
         unknown_terminal = any(
@@ -534,6 +538,8 @@ class C2SkillService:
             )
         if unknown_terminal:
             limitations.append("A TeamServer operation has an unknown outcome after interruption or transport loss.")
+        if agent_incomplete:
+            limitations.append(getattr(result, "failure_reason", "") or "The agent analysis did not finish successfully.")
         if validation_warnings and not raw_output and isinstance(output, dict):
             raw_output = json.dumps(output, ensure_ascii=False)
         evidence = self._skill_evidence(run) + list(run["terminal_observations"])

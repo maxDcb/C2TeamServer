@@ -1,11 +1,11 @@
 version = 1
-revision = 5
+revision = 3
 requires-python = ">=3.12"
 
 [[package]]
 name = "agent-core"
-version = "0.6.0"
-source = { git = "https://github.com/maxDcb/agent-core.git?rev=dfa341b06850600192172a6ffcc422ed022ad244#dfa341b06850600192172a6ffcc422ed022ad244" }
+version = "0.7.0"
+source = { git = "https://github.com/maxDcb/agent-core.git?rev=f52ca373dcab1cca3c0100cf583730f567da6165#f52ca373dcab1cca3c0100cf583730f567da6165" }
 dependencies = [
     { name = "anthropic" },
     { name = "jsonschema", extra = ["format"] },
@@ -175,7 +175,7 @@ test = [
 
 [package.metadata]
 requires-dist = [
-    { name = "agent-core", git = "https://github.com/maxDcb/agent-core.git?rev=dfa341b06850600192172a6ffcc422ed022ad244" },
+    { name = "agent-core", git = "https://github.com/maxDcb/agent-core.git?rev=f52ca373dcab1cca3c0100cf583730f567da6165" },
     { name = "donut-shellcode", git = "https://github.com/maxDcb/donut.git?rev=728289d3d8b694c642c6f7f7c79b7bce62f788eb" },
     { name = "gitpython", specifier = "==3.2.1" },
     { name = "grpcio", specifier = "==1.84.1" },

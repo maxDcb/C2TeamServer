@@ -57,6 +57,34 @@ def import_legacy_sessions(repo: SessionRepository, storage_dir: Path) -> None:
         logger.info("Imported legacy assistant session %s", session_id)
 
 
+def migrate_conversation_namespace(repo: SessionRepository, namespace_id: str = "c2client") -> None:
+    """Copy pre-0.7 unscoped conversations into the namespace used by C2Client.
+
+    Keep the source files for recovery, and never replace a conversation that
+    has already been created in the new namespace.
+    """
+    migrated = set(repo.list_session_ids(namespace_id=namespace_id))
+    for session_id in repo.list_session_ids():
+        if session_id in migrated:
+            continue
+        with repo.acquire_session(session_id, namespace_id=namespace_id):
+            if session_id in repo.list_session_ids(namespace_id=namespace_id):
+                continue
+            with repo.acquire_session(session_id):
+                state = repo.load(session_id)
+                state["meta"] = {**state.get("meta", {}), "revision": 0}
+                repo.save(session_id, state, namespace_id=namespace_id)
+                for trace_summary in repo.list_run_traces(session_id):
+                    run_id = trace_summary.get("run_id")
+                    if not isinstance(run_id, str):
+                        continue
+                    trace = repo.load_run_trace(session_id, run_id)
+                    if trace is not None:
+                        repo.save_run_trace(session_id, trace, namespace_id=namespace_id)
+            migrated.add(session_id)
+            logger.info("Migrated assistant session %s into %s", session_id, namespace_id)
+
+
 def _is_legacy_session(payload: object) -> bool:
     if not isinstance(payload, dict):
         return False

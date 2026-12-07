@@ -8,7 +8,7 @@ from agent_core.conversation import AgentOrchestrator, AgentTurnResult, SessionM
 from agent_core.spi import PolicyEngine, build_memory_provider, build_provider
 
 from ..capabilities.bundles import CONVERSATION_BUNDLES, TOOL_BUNDLES
-from ..storage.migration import import_legacy_sessions
+from ..storage.migration import import_legacy_sessions, migrate_conversation_namespace
 from ..tools.registry import build_c2_tool_registry
 from .hooks import C2DomainHooks
 from .settings import build_c2_agent_settings
@@ -20,6 +20,7 @@ class C2AssistantAgent:
         self.domain_hooks = C2DomainHooks()
         session_repo = SessionRepository(settings.session_file)
         import_legacy_sessions(session_repo, settings.session_file.parent)
+        migrate_conversation_namespace(session_repo)
         self.session_manager = SessionManager(session_repo, default_session_id="default")
         self.orchestrator = AgentOrchestrator(
             settings=settings,
@@ -63,7 +64,7 @@ class C2AssistantAgent:
 
     def stop_pending_tool_wait(self, *, pending_id: str, session_id: str = "default") -> bool:
         """Discard only the agent wait checkpoint, without changing the remote command."""
-        with self.session_manager.session_scope(session_id):
+        with self.session_manager.session_scope(session_id, namespace_id="c2client"):
             key = self.orchestrator.PENDING_TURN_META_KEY
             pending = self.session_manager.get_state().get("meta", {}).get(key)
             if pending is None:

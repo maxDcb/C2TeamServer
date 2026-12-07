@@ -302,7 +302,7 @@ def test_recon_skill_retains_model_output_outside_schema(tmp_path, model_output)
         run = service.reconcile(run["run_id"])
 
     report = run["report"]
-    assert report["outcome"] == "complete"
+    assert report["outcome"] == "partial"
     assert report["raw_output"] == model_output
     assert report["validation_warnings"]
     if model_output.startswith("{"):
@@ -604,3 +604,19 @@ def test_skill_reports_incomplete_server_output_without_losing_analysis(tmp_path
     assert report["observations"][0]["source_id"] == "job-1"
     assert "netstat returned" in report["limitations"][0]
     assert report["evidence"][0]["output_complete"] is False
+
+
+def test_skill_does_not_call_failed_agent_analysis_complete(tmp_path):
+    service = C2SkillService(ReconGrpc(), storage_dir=tmp_path / "skills")
+    run = {
+        "run_id": "failed-analysis", "steps": [], "terminal_observations": [],
+        "completion_tools": [], "manual_uncertainty": False,
+    }
+    result = SimpleNamespace(
+        status="failed", outcome="failed", failure_reason="Provider request failed.",
+        raw_content="", output={"summary": "Draft", "observations": [], "limitations": []},
+    )
+
+    report = service._apply_agentic_skill_result(run, result)["report"]
+    assert report["outcome"] == "partial"
+    assert "Provider request failed." in report["limitations"]

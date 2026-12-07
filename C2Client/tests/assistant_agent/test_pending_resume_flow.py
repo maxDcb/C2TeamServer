@@ -113,13 +113,14 @@ def test_agent_core_can_resume_pending_tool_result(tmp_path, ok):
 
     assert completed.status == "completed"
     assert completed.content == "final after tool output"
-    assert [block.kind for block in orchestrator.session_manager.get_context_blocks()] == [
-        "tool_exchange",
-        "conversation_turn",
-    ]
-    assert orchestrator.session_manager.get_state()["tool_history"][-1]["status"] == (
-        "ok" if ok else "tool_error"
-    )
+    with orchestrator.session_manager.session_scope("default", namespace_id="c2client-test"):
+        assert [block.kind for block in orchestrator.session_manager.get_context_blocks()] == [
+            "tool_exchange",
+            "conversation_turn",
+        ]
+        assert orchestrator.session_manager.get_state()["tool_history"][-1]["status"] == (
+            "ok" if ok else "tool_error"
+        )
 
 
 def _tool_envelope(provider):
@@ -200,7 +201,8 @@ def test_deferred_large_result_preserves_status_and_exact_output(tmp_path, ok, s
     assert orchestrator.artifact_store.read_all_text(
         namespace_id="c2client-test", artifact_id=envelope["artifact"]["artifact_id"]
     ) == output
-    assert orchestrator.session_manager.get_state()["tool_history"][-1]["status"] == status
+    with orchestrator.session_manager.session_scope("default", namespace_id="c2client-test"):
+        assert orchestrator.session_manager.get_state()["tool_history"][-1]["status"] == status
 
 
 class ReadingProvider(FakeProvider):
