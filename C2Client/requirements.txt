@@ -13,4 +13,5 @@ pytest==9.1.1
 pytest-qt==4.5.0
 git+https://github.com/maxDcb/donut.git@728289d3d8b694c642c6f7f7c79b7bce62f788eb#egg=donut-shellcode
 markdown==3.11.2
+mcp==2.3.0
 PyYAML==6.0.3

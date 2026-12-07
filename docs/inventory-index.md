@@ -19,6 +19,12 @@
 | Prérogatives des composants | [Première passe](component-prerogatives-audit.md) | Gitlinks alignés du 25 octobre et code des trois parents | Responsabilités, état détenu, frontières de confiance et vérifications à poursuivre |
 | Interactions GUI ↔ serveur | [Audit des listeners](listener-ui-server-audit.md) | `codex/dev-general` après alignement des transports | Création, état, arrêt et reconnexion des listeners ; écarts et tests à compléter |
 
+## Inventaire transversal récent
+
+| Sujet | Inventaire | Référence examinée | Couverture |
+| --- | --- | --- | --- |
+| Accès MCP aux capacités du client | [Client Python et MCP](mcp-ui-capability-inventory.md) | `master` `750d541`, 7 décembre 2026 | API gRPC réutilisable, fonctions locales ou liées à Qt, limites de l'assistant intégré et ordre d'extraction |
+
 ## Dépôts et maintenance
 
 | Dépôt ou famille | Relation | Maintenance communiquée | Où le suivre |

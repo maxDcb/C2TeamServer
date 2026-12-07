@@ -111,6 +111,7 @@ docker run --rm -it \
 - [Implant asset contract](docs/implants.md)
 - [CI/CD contract](docs/ci-cd.md)
 - [Integration runtime](docs/integration.md)
+- [Local MCP server](docs/mcp.md)
 
 ## Blog Series
 

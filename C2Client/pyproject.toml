@@ -20,6 +20,7 @@ dependencies = [
     "agent-core @ git+https://github.com/maxDcb/agent-core.git@f52ca373dcab1cca3c0100cf583730f567da6165",
     "donut-shellcode @ git+https://github.com/maxDcb/donut.git@728289d3d8b694c642c6f7f7c79b7bce62f788eb",
     "markdown==3.11.2",
+    "mcp==2.3.0",
     "PyYAML==6.0.3"
 ]
 
@@ -50,3 +51,4 @@ C2Client = [
 [project.scripts]
 c2client = "C2Client.GUI:main"  # Entry point for CLI tool
 c2jobs = "C2Client.jobs_cli:main"
+c2mcp = "C2Client.mcp_server:main"

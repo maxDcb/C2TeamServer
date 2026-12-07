@@ -1,0 +1,186 @@
+"""MCP protocol contract for the read-only TeamServer adapter."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import sys
+from unittest import mock
+
+import pytest
+from mcp import Client, StdioServerParameters
+
+from C2Client.grpcClient import GrpcClient, TeamServerApi_pb2 as pb
+from C2Client.mcp_server import build_server
+
+
+class FakeTeamServerClient:
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+    def listListeners(self):
+        self.calls.append("ListListeners")
+        return [
+            pb.Listener(listener_hash="listener-1", type="https", ip="127.0.0.1",
+                        port=8443, token="must-not-leak"),
+            pb.Listener(listener_hash="listener-2", type="tcp", port=9000),
+        ]
+
+    def listSessions(self):
+        self.calls.append("ListSessions")
+        return [pb.Session(beacon_hash="beacon-1", listener_hash="listener-1",
+                           hostname="host-1", state=pb.SESSION_STATE_RUNNING)]
+
+    def listSessionHistory(self):
+        self.calls.append("ListSessionHistory")
+        return [*self.listSessions(), pb.Session(beacon_hash="old", archived=True)]
+
+    def listArtifacts(self, query):
+        self.calls.append("ListArtifacts")
+        assert query.name_contains == "report"
+        return [pb.ArtifactSummary(artifact_id="a-1", name="report.txt", size=5)]
+
+    def listCommands(self, query):
+        self.calls.append("ListCommands")
+        assert query.kind == "common"
+        return [pb.CommandSpec(name="help", description="Show help")]
+
+    def getCommandHelp(self, request):
+        self.calls.append("GetCommandHelp")
+        assert request.command == "help"
+        return pb.CommandHelpResponse(status=pb.OK, command="help", help="Help text")
+
+    def listModules(self, session):
+        self.calls.append("ListModules")
+        assert (session.beacon_hash, session.listener_hash) == ("beacon-1", "listener-1")
+        return [pb.LoadedModule(name="sample", state="loaded")]
+
+    def listJobExecutions(self, after_created_at, after_job_id, page_size):
+        self.calls.append("ListJobExecutions")
+        assert (after_created_at, after_job_id, page_size) == (0, "", 25)
+        return pb.ListJobExecutionsResponse(jobs=[self._job()])
+
+    def getJobExecutionRecord(self, job_id):
+        self.calls.append("GetJobExecution")
+        assert job_id == "job-1"
+        return self._job()
+
+    def getJobOutputChunk(self, job_id, offset, max_bytes):
+        self.calls.append("GetJobOutputChunk")
+        assert (job_id, offset, max_bytes) == ("job-1", 0, 5)
+        return pb.GetJobOutputChunkResponse(data=b"hello", total_size=5,
+                                            next_offset=5, complete=True)
+
+    @staticmethod
+    def _job():
+        return pb.JobExecutionRecord(job_id="job-1", operation="echo", state="succeeded",
+                                     output_size=5, output_inline=b"hello", operator_username="alice")
+
+
+@pytest.fixture
+def anyio_backend():
+    return "asyncio"
+
+
+@pytest.mark.anyio
+async def test_mcp_read_only_tools_use_teamserver_and_bound_results():
+    fake = FakeTeamServerClient()
+    factory_calls = []
+    server = build_server(lambda: factory_calls.append(True) or fake)
+
+    async with Client(server, raise_exceptions=True) as client:
+        tools = await client.list_tools()
+        names = {tool.name for tool in tools.tools}
+        assert names == {
+            "list_listeners", "list_sessions", "list_artifacts", "list_commands",
+            "get_command_help", "list_modules", "list_jobs", "get_job", "read_job_output",
+        }
+        assert all(tool.annotations and tool.annotations.read_only_hint for tool in tools.tools)
+        assert factory_calls == []  # Discovery works while TeamServer is unavailable.
+
+        listeners = (await client.call_tool("list_listeners", {"limit": 1})).structured_content
+        assert listeners["total"] == 2
+        assert listeners["next_offset"] == 1
+        assert listeners["listeners"][0]["listener_hash"] == "listener-1"
+        assert "token" not in listeners["listeners"][0]
+        assert (await client.call_tool("list_listeners", {"offset": 1, "limit": 1})).structured_content[
+            "listeners"][0]["listener_hash"] == "listener-2"
+
+        sessions = (await client.call_tool("list_sessions", {"include_history": True})).structured_content
+        assert sessions["total"] == 2
+        assert sessions["sessions"][1]["archived"] is True
+        assert (await client.call_tool("list_artifacts", {"name_contains": "report"})).structured_content[
+            "artifacts"][0]["artifact_id"] == "a-1"
+        assert (await client.call_tool("list_commands", {"kind": "common"})).structured_content[
+            "commands"][0]["name"] == "help"
+        assert (await client.call_tool("get_command_help", {"command": "help"})).structured_content[
+            "help"] == "Help text"
+        assert (await client.call_tool("list_modules", {
+            "beacon_hash": "beacon-1", "listener_hash": "listener-1",
+        })).structured_content["modules"][0]["name"] == "sample"
+        assert (await client.call_tool("list_jobs", {"page_size": 25})).structured_content[
+            "jobs"][0]["job_id"] == "job-1"
+        job = (await client.call_tool("get_job", {"job_id": "job-1"})).structured_content
+        assert job["output_size"] == 5
+        assert "output_inline" not in job
+        chunk = (await client.call_tool("read_job_output", {
+            "job_id": "job-1", "max_bytes": 5,
+        })).structured_content
+        assert chunk["text"] == "hello"
+        assert chunk["data_base64"] == "aGVsbG8="
+        assert chunk["complete"] is True
+
+    assert factory_calls == [True]
+    assert set(fake.calls) == {
+        "ListListeners", "ListSessions", "ListSessionHistory", "ListArtifacts",
+        "ListCommands", "GetCommandHelp", "ListModules", "ListJobExecutions",
+        "GetJobExecution", "GetJobOutputChunk",
+    }
+
+
+@pytest.mark.anyio
+async def test_invalid_mcp_arguments_are_rejected_before_connection():
+    factory = mock.Mock()
+    async with Client(build_server(factory), raise_exceptions=True) as client:
+        for name, arguments in (
+            ("list_listeners", {"limit": 101}),
+            ("list_sessions", {"offset": -1}),
+            ("get_command_help", {"command": "help", "beacon_hash": "only-one"}),
+            ("list_modules", {"beacon_hash": "b", "listener_hash": ""}),
+            ("list_jobs", {"page_size": 101}),
+            ("read_job_output", {"job_id": "job-1", "max_bytes": 4097}),
+        ):
+            result = await client.call_tool(name, arguments)
+            assert result.is_error, name
+    factory.assert_not_called()
+
+
+def test_job_record_lookup_does_not_fetch_large_output():
+    client = object.__new__(GrpcClient)
+    client.stub = mock.MagicMock()
+    client.metadata = []
+    client._unary_rpc = lambda _operation, call: call()
+    client.stub.GetJobExecution.return_value = pb.JobExecutionRecord(
+        job_id="job-1", output_size=1024, output_inline=b"preview",
+    )
+
+    record = client.getJobExecutionRecord("job-1")
+
+    assert record.output_inline == b"preview"
+    client.stub.GetJobOutputChunk.assert_not_called()
+
+
+@pytest.mark.anyio
+async def test_stdio_entrypoint_exposes_tools_without_connecting_to_teamserver():
+    repo_root = Path(__file__).resolve().parents[2]
+    params = StdioServerParameters(
+        command=sys.executable,
+        args=["-m", "C2Client.mcp_server"],
+        env={
+            "C2_PROTOCOL_PYTHON_ROOT": str(repo_root / "build-codex-scratch/generated/python_protocol"),
+            "C2_ENV_FILE": str(repo_root / "C2Client/tests/.missing-test.env"),
+        },
+    )
+    async with Client(params) as client:
+        names = {tool.name for tool in (await client.list_tools()).tools}
+    assert "list_sessions" in names
+    assert "read_job_output" in names

@@ -517,10 +517,13 @@ class GrpcClient:
         return self._complete_job_output(job)
 
     def getJobExecution(self, job_id: str) -> Any:
+        return self._complete_job_output(self.getJobExecutionRecord(job_id))
+
+    def getJobExecutionRecord(self, job_id: str) -> Any:
+        """Return the bounded server record without fetching every output chunk."""
         request = TeamServerApi_pb2.GetJobExecutionRequest(job_id=job_id)
-        job = self._unary_rpc("GetJobExecution", lambda: self.stub.GetJobExecution(
+        return self._unary_rpc("GetJobExecution", lambda: self.stub.GetJobExecution(
             request, metadata=self.metadata, timeout=env_int("C2_GRPC_JOB_TIMEOUT_SEC", 10, minimum=1)))
-        return self._complete_job_output(job)
 
     def _complete_job_output(self, job: Any) -> Any:
         if not hasattr(job, "output_size"):
