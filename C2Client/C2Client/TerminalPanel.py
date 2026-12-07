@@ -7,7 +7,6 @@ import subprocess
 import tempfile
 from threading import Lock
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Any
 from PyQt6.QtCore import Qt, QEvent, QThread, QTimer, pyqtSignal, QObject
 from PyQt6.QtGui import QShortcut, QTextCursor, QTextDocument
@@ -36,7 +35,7 @@ from .operations import TeamServerOperations
 from .panel_style import apply_dark_panel_style
 from .TerminalModules.Batcave import batcave
 
-from .module_discovery import DiscoveryRequest, ModuleDiscoveryService
+from .module_discovery import GeneratorKind, ModuleDiscoveryService, default_discovery_request
 
 logger = logging.getLogger(__name__)
 _activeWorkerThreads = set()
@@ -67,18 +66,12 @@ def load_local_modules(*, force=False):
         if _localModulesLoaded and not force:
             return
         service = ModuleDiscoveryService()
-        root = os.path.dirname(__file__)
-        for directory_key, configuration_key, default_dir, default_conf, registry in (
-            ("C2_DROPPER_MODULES_DIR", "C2_DROPPER_MODULES_CONF", "DropperModules", "DropperModules.conf", "dropper"),
-            ("C2_SHELLCODE_MODULES_DIR", "C2_SHELLCODE_MODULES_CONF", "ShellCodeModules", "ShellCodeModules.conf", "shellcode"),
-        ):
-            directory = env_path(directory_key) or Path(root) / default_dir
-            configuration = env_path(configuration_key) or Path(root) / default_conf
-            result = service.discover(DiscoveryRequest(directory, configuration))
+        for kind in GeneratorKind:
+            result = service.discover(default_discovery_request(kind))
             for error in result.errors:
                 logger.warning("Local %s module discovery %s (%s): %s",
-                               registry, error.kind.value, error.source, error.message)
-            if registry == "dropper":
+                               kind.value, error.kind.value, error.source, error.message)
+            if kind is GeneratorKind.DROPPER:
                 DropperModules = list(result.modules)
             else:
                 ShellCodeModules = list(result.modules)

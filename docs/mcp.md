@@ -12,6 +12,8 @@ Le point d'entrée `c2mcp` expose une interface MCP sur l'API gRPC du TeamServer
 | `list_commands` | Catalogue des commandes et description de leurs arguments. |
 | `get_command_help` | Aide d'une commande, avec une session optionnelle. |
 | `list_modules` | Modules chargés pour une session précise. |
+| `list_local_generators` | Modules dropper ou shellcode installés localement, sans cloner de dépôt. |
+| `sync_local_generators` | Clone les dépôts manquants de la configuration locale, puis retourne les modules trouvés et les erreurs. |
 | `list_jobs` | Page de jobs durables selon le curseur du TeamServer. |
 | `get_job` | État et métadonnées d'un job, sans charger toute sa sortie. |
 | `read_job_output` | Au plus 4 Kio de sortie par appel, avec un décalage et les octets exacts en base64. |
@@ -19,6 +21,8 @@ Le point d'entrée `c2mcp` expose une interface MCP sur l'API gRPC du TeamServer
 | `send_session_command` | Soumet une commande à une session désignée par `beacon_hash` et `listener_hash` ; renvoie `job_id` et `state`. |
 
 Les listes d'inventaire acceptent `offset` et `limit` (1 à 100), et renvoient `next_offset` lorsqu'une autre page existe. `list_jobs` reprend `next_created_at` et `next_job_id` du TeamServer. `read_job_output` renvoie `next_offset`, `total_size` et `complete` pour lire une sortie par morceaux.
+
+`list_local_generators` et `sync_local_generators` prennent `kind="dropper"` ou `kind="shellcode"`, ainsi que `offset` et `limit`. Ils renvoient `modules`, `total`, `next_offset`, `cloned` et des `errors` avec `kind`, `source` et `message`. Ces outils utilisent le service local sans Qt et ne nécessitent pas de connexion au TeamServer. La découverte charge les modules Python au moment de l'appel ; `sync_local_generators` peut aussi effectuer des clones réseau. Les chemins suivent `C2_DROPPER_MODULES_DIR`, `C2_DROPPER_MODULES_CONF`, `C2_SHELLCODE_MODULES_DIR` et `C2_SHELLCODE_MODULES_CONF`, ou les chemins du client par défaut.
 
 `host_artifact` accepte `artifact_reference` (ID ou nom exact), `listener_hash`, et un `hosted_filename` optionnel. `send_session_command` accepte `beacon_hash`, `listener_hash` et `command`. Pour les deux outils, le harness peut fournir `job_id` : il doit réutiliser le même identifiant et les mêmes arguments si la réponse initiale est perdue ou incertaine. Sans identifiant fourni, le client en génère un. L'état retourné est celui du reçu du serveur, notamment `queued`, `succeeded`, `failed` ou `outcome_unknown`. Utiliser `get_job` pour suivre le job et `read_job_output` pour lire sa sortie ; une commande `queued` n'est pas encore un résultat d'exécution.
 
@@ -53,10 +57,8 @@ Fournir `C2_PASSWORD` par le mécanisme de secrets ou l'environnement du harness
 
 Après une installation de release, le point d'entrée se trouve sous `<prefix>/client/.venv/bin/c2mcp`. Utiliser `<prefix>/client/config/client.env` comme `C2_ENV_FILE` et `<prefix>/client/app` comme `C2_PROTOCOL_PYTHON_ROOT`. Le fichier `client.env` installé contient l'adresse, le certificat et le nom de l'opérateur, mais pas son mot de passe.
 
-## Tranche de développement suivante
+## Génération locale des droppers
 
-La prochaine tranche comprendra **la génération locale des droppers** :
-
-La génération des droppers utilise actuellement `DropperWorker(QObject)` et le registre de modules de `TerminalPanel.py`. La logique devra être extraite dans un service Python sans Qt, appelé ensuite par l'UI et par le MCP. Le lieu des fichiers temporaires et des modules installés devra être défini pour le processus MCP.
+La génération des droppers utilise actuellement `DropperWorker(QObject)` dans `TerminalPanel.py`. Son exécution par MCP demandera un service de génération Python sans Qt et un emplacement de travail défini pour les fichiers produits.
 
 Les skills d'un harness seront définis sur les outils réellement disponibles après validation de cette tranche. Voir [l'inventaire des capacités du client](mcp-ui-capability-inventory.md) pour les autres fonctions et leurs dépendances à Qt.

@@ -10,8 +10,10 @@ import pytest
 from C2Client.module_discovery import (
     DiscoveryErrorKind,
     DiscoveryRequest,
+    GeneratorKind,
     InvalidDiscoveryRequest,
     ModuleDiscoveryService,
+    default_discovery_request,
 )
 
 
@@ -76,7 +78,7 @@ def test_discovery_can_list_without_cloning_and_reports_import_error(tmp_path):
     assert result.cloned == ()
     assert any(error.kind is DiscoveryErrorKind.IMPORT and error.source == "Broken"
                for error in result.errors)
-    assert not any(call[0] == "clone" for call in dependencies.calls)
+    assert not any(call[0] in {"mkdir", "read", "exists", "clone"} for call in dependencies.calls)
 
 
 def test_discovery_validates_request_and_reports_configuration_error(tmp_path):
@@ -112,6 +114,19 @@ def test_default_dependencies_load_local_module_only_on_discover(tmp_path):
     finally:
         sys.modules.pop("ServiceFixtureGenerator", None)
         sys.path.remove(str(package_dir))
+
+
+def test_default_request_resolves_configured_paths(monkeypatch, tmp_path):
+    modules_dir = tmp_path / "droppers"
+    configuration = tmp_path / "droppers.conf"
+    monkeypatch.setenv("C2_DROPPER_MODULES_DIR", str(modules_dir))
+    monkeypatch.setenv("C2_DROPPER_MODULES_CONF", str(configuration))
+
+    request = default_discovery_request(GeneratorKind.DROPPER, clone_missing=False)
+
+    assert request == DiscoveryRequest(modules_dir, configuration, clone_missing=False)
+    with pytest.raises(InvalidDiscoveryRequest):
+        default_discovery_request("dropper")
 
 
 def test_service_import_does_not_load_pyqt_or_git_or_touch_filesystem():

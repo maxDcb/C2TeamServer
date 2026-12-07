@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import sys
+from types import SimpleNamespace
 from unittest import mock
 
 import pytest
@@ -11,6 +12,7 @@ from mcp import Client, StdioServerParameters
 
 from C2Client.grpcClient import GrpcClient, TeamServerApi_pb2 as pb
 from C2Client.mcp_server import build_server
+from C2Client.module_discovery import DiscoveryError, DiscoveryErrorKind, DiscoveryResult
 
 
 class FakeTeamServerClient:
@@ -93,12 +95,14 @@ async def test_mcp_read_only_tools_use_teamserver_and_bound_results():
         assert names == {
             "list_listeners", "list_sessions", "list_artifacts", "list_commands",
             "get_command_help", "list_modules", "list_jobs", "get_job", "read_job_output",
-            "host_artifact", "send_session_command",
+            "host_artifact", "send_session_command", "list_local_generators", "sync_local_generators",
         }
         assert all(tool.annotations and tool.annotations.read_only_hint
-                   for tool in tools.tools if tool.name not in {"host_artifact", "send_session_command"})
+                   for tool in tools.tools if tool.name not in {
+                       "host_artifact", "send_session_command", "sync_local_generators"})
         assert all(tool.annotations and not tool.annotations.read_only_hint
-                   for tool in tools.tools if tool.name in {"host_artifact", "send_session_command"})
+                   for tool in tools.tools if tool.name in {
+                       "host_artifact", "send_session_command", "sync_local_generators"})
         assert factory_calls == []  # Discovery works while TeamServer is unavailable.
 
         listeners = (await client.call_tool("list_listeners", {"limit": 1})).structured_content
@@ -142,6 +146,44 @@ async def test_mcp_read_only_tools_use_teamserver_and_bound_results():
 
 
 @pytest.mark.anyio
+async def test_mcp_local_discovery_uses_service_without_connecting_to_teamserver():
+    requests = []
+
+    class FakeDiscoveryService:
+        def discover(self, request):
+            requests.append(request)
+            return DiscoveryResult(
+                (SimpleNamespace(__name__="Demo"), SimpleNamespace(__name__="Other")),
+                ("Demo",) if request.clone_missing else (),
+                (DiscoveryError(DiscoveryErrorKind.IMPORT, "Broken", "missing dependency"),),
+            )
+
+    factory = mock.Mock()
+    async with Client(build_server(factory, discovery_service_factory=FakeDiscoveryService),
+                      raise_exceptions=True) as client:
+        listed = (await client.call_tool("list_local_generators", {
+            "kind": "dropper", "offset": 1, "limit": 1,
+        })).structured_content
+        assert listed == {
+            "kind": "dropper", "modules": [{"name": "Other"}], "total": 2,
+            "next_offset": None, "cloned": [],
+            "errors": [{"kind": "import", "source": "Broken", "message": "missing dependency"}],
+        }
+        synced = (await client.call_tool("sync_local_generators", {
+            "kind": "shellcode",
+        })).structured_content
+        assert synced["cloned"] == ["Demo"]
+        assert synced["modules"][0]["name"] == "Demo"
+
+    assert [(request.clone_missing, request.directory.name, request.configuration.name)
+            for request in requests] == [
+        (False, "DropperModules", "DropperModules.conf"),
+        (True, "ShellCodeModules", "ShellCodeModules.conf"),
+    ]
+    factory.assert_not_called()
+
+
+@pytest.mark.anyio
 async def test_invalid_mcp_arguments_are_rejected_before_connection():
     factory = mock.Mock()
     async with Client(build_server(factory), raise_exceptions=True) as client:
@@ -150,6 +192,8 @@ async def test_invalid_mcp_arguments_are_rejected_before_connection():
             ("list_sessions", {"offset": -1}),
             ("get_command_help", {"command": "help", "beacon_hash": "only-one"}),
             ("list_modules", {"beacon_hash": "b", "listener_hash": ""}),
+            ("list_local_generators", {"kind": "unknown"}),
+            ("sync_local_generators", {"kind": "dropper", "limit": 101}),
             ("list_jobs", {"page_size": 101}),
             ("read_job_output", {"job_id": "job-1", "max_bytes": 4097}),
             ("host_artifact", {"artifact_reference": "", "listener_hash": "listener"}),
@@ -270,3 +314,5 @@ async def test_stdio_entrypoint_exposes_tools_without_connecting_to_teamserver()
         names = {tool.name for tool in (await client.list_tools()).tools}
     assert "list_sessions" in names
     assert "read_job_output" in names
+    assert "list_local_generators" in names
+    assert "sync_local_generators" in names

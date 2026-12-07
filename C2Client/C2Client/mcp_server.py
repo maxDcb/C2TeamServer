@@ -16,6 +16,9 @@ from mcp.types import ToolAnnotations
 
 from .env import env_bool, env_int, env_value
 from .grpcClient import GrpcClient, TeamServerApi_pb2
+from .module_discovery import (
+    GeneratorKind, ModuleDiscoveryService, default_discovery_request,
+)
 from .operations import TeamServerOperations
 
 
@@ -61,7 +64,8 @@ def _job_record(job: Any) -> dict[str, Any]:
     }
 
 
-def build_server(client_factory: Callable[[], Any]) -> MCPServer:
+def build_server(client_factory: Callable[[], Any], *,
+                 discovery_service_factory: Callable[[], ModuleDiscoveryService] = ModuleDiscoveryService) -> MCPServer:
     """Create the MCP server; connect to TeamServer only on the first tool call."""
     server = MCPServer("Exploration C2")
     client_lock = Lock()
@@ -81,6 +85,34 @@ def build_server(client_factory: Callable[[], Any]) -> MCPServer:
             raise ToolError(f"TeamServer RPC failed: {error.code().name}.") from error
         except (OSError, ValueError) as error:
             raise ToolError(f"TeamServer request failed: {error}") from error
+
+    def discover_local(kind: str, clone_missing: bool, offset: int, limit: int) -> dict[str, Any]:
+        _validate_page(offset, limit)
+        try:
+            generator_kind = GeneratorKind(kind)
+            request = default_discovery_request(generator_kind, clone_missing=clone_missing)
+            result = discovery_service_factory().discover(request)
+        except ValueError as error:
+            raise ToolError(f"Local module discovery request failed: {error}") from error
+        records = [{"name": str(module.__name__)} for module in result.modules]
+        page = _page(records, offset, limit, "modules")
+        return {
+            "kind": generator_kind.value,
+            **page,
+            "cloned": list(result.cloned),
+            "errors": [{"kind": error.kind.value, "source": error.source, "message": error.message}
+                       for error in result.errors],
+        }
+
+    @server.tool(annotations=READ_ONLY)
+    def list_local_generators(kind: str, offset: int = 0, limit: int = 50) -> dict[str, Any]:
+        """List installed dropper or shellcode generators without cloning repositories."""
+        return discover_local(kind, False, offset, limit)
+
+    @server.tool(annotations=PUBLISH)
+    def sync_local_generators(kind: str, offset: int = 0, limit: int = 50) -> dict[str, Any]:
+        """Clone missing configured generators, then list installed modules and discovery errors."""
+        return discover_local(kind, True, offset, limit)
 
     @server.tool(annotations=PUBLISH)
     def host_artifact(artifact_reference: str, listener_hash: str,

@@ -23,6 +23,11 @@ class DiscoveryErrorKind(str, Enum):
     IMPORT = "import"
 
 
+class GeneratorKind(str, Enum):
+    DROPPER = "dropper"
+    SHELLCODE = "shellcode"
+
+
 @dataclass(frozen=True, slots=True)
 class DiscoveryError:
     kind: DiscoveryErrorKind
@@ -97,6 +102,26 @@ def _repository_name(repository: str) -> str | None:
     return name
 
 
+def default_discovery_request(kind: GeneratorKind, *, clone_missing: bool = True) -> DiscoveryRequest:
+    """Resolve the same local registry paths for UI, assistant and MCP callers."""
+    from .env import env_path
+
+    if not isinstance(kind, GeneratorKind):
+        raise InvalidDiscoveryRequest("kind must be dropper or shellcode.")
+    root = Path(__file__).parent
+    if kind is GeneratorKind.DROPPER:
+        directory_key, configuration_key = "C2_DROPPER_MODULES_DIR", "C2_DROPPER_MODULES_CONF"
+        default_directory, default_configuration = "DropperModules", "DropperModules.conf"
+    else:
+        directory_key, configuration_key = "C2_SHELLCODE_MODULES_DIR", "C2_SHELLCODE_MODULES_CONF"
+        default_directory, default_configuration = "ShellCodeModules", "ShellCodeModules.conf"
+    return DiscoveryRequest(
+        env_path(directory_key) or root / default_directory,
+        env_path(configuration_key) or root / default_configuration,
+        clone_missing=clone_missing,
+    )
+
+
 class ModuleDiscoveryService:
     def __init__(self, dependencies: DiscoveryDependencies | None = None):
         self.dependencies = dependencies if dependencies is not None else LocalDiscoveryDependencies()
@@ -113,12 +138,14 @@ class ModuleDiscoveryService:
         errors: list[DiscoveryError] = []
         cloned: list[str] = []
         modules: list[Any] = []
-        try:
-            dependencies.ensure_directory(request.directory)
-            repositories = dependencies.read_repositories(request.configuration)
-        except (OSError, UnicodeError) as exc:
-            return DiscoveryResult((), (), (DiscoveryError(
-                DiscoveryErrorKind.CONFIGURATION, str(request.configuration), str(exc)),))
+        repositories: list[str] = []
+        if request.clone_missing:
+            try:
+                dependencies.ensure_directory(request.directory)
+                repositories = dependencies.read_repositories(request.configuration)
+            except (OSError, UnicodeError) as exc:
+                return DiscoveryResult((), (), (DiscoveryError(
+                    DiscoveryErrorKind.CONFIGURATION, str(request.configuration), str(exc)),))
 
         for raw in repositories:
             repository = raw.strip()
