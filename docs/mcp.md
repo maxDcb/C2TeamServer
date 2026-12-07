@@ -14,6 +14,7 @@ Le point d'entrée `c2mcp` expose une interface MCP sur l'API gRPC du TeamServer
 | `list_modules` | Modules chargés pour une session précise. |
 | `list_local_generators` | Modules dropper ou shellcode installés localement, sans cloner de dépôt. |
 | `sync_local_generators` | Clone les dépôts manquants de la configuration locale, puis retourne les modules trouvés et les erreurs. |
+| `generate_local_dropper` | Génère un dropper avec les modules locaux installés, héberge ses fichiers sur le listener choisi et renvoie la commande d'exécution. |
 | `list_jobs` | Page de jobs durables selon le curseur du TeamServer. |
 | `get_job` | État et métadonnées d'un job, sans charger toute sa sortie. |
 | `read_job_output` | Au plus 4 Kio de sortie par appel, avec un décalage et les octets exacts en base64. |
@@ -23,6 +24,8 @@ Le point d'entrée `c2mcp` expose une interface MCP sur l'API gRPC du TeamServer
 Les listes d'inventaire acceptent `offset` et `limit` (1 à 100), et renvoient `next_offset` lorsqu'une autre page existe. `list_jobs` reprend `next_created_at` et `next_job_id` du TeamServer. `read_job_output` renvoie `next_offset`, `total_size` et `complete` pour lire une sortie par morceaux.
 
 `list_local_generators` et `sync_local_generators` prennent `kind="dropper"` ou `kind="shellcode"`, ainsi que `offset` et `limit`. Ils renvoient `modules`, `total`, `next_offset`, `cloned` et des `errors` avec `kind`, `source` et `message`. Ces outils utilisent le service local sans Qt et ne nécessitent pas de connexion au TeamServer. La découverte charge les modules Python au moment de l'appel ; `sync_local_generators` peut aussi effectuer des clones réseau. Les chemins suivent `C2_DROPPER_MODULES_DIR`, `C2_DROPPER_MODULES_CONF`, `C2_SHELLCODE_MODULES_DIR` et `C2_SHELLCODE_MODULES_CONF`, ou les chemins du client par défaut.
+
+`generate_local_dropper` prend `module`, `download_listener_hash`, `beacon_listener_hash`, et éventuellement `target_arch` (`x86`, `x64` ou `arm64`), `shellcode_generator` (`donut` par défaut, ou un module shellcode installé) et `additional_args` (liste de chaînes). Il consulte les modules installés sans déclencher de clone, puis utilise un répertoire temporaire pour le beacon et le shellcode intermédiaires. Le résultat structuré contient `ok`, `execution_command`, `hosted_files`, `target_os` et une erreur typée en cas d'échec. `hosted_files` permet de voir les fichiers déjà envoyés si un envoi ultérieur échoue. Certains modules tiers écrivent aussi dans leur propre répertoire de module.
 
 `host_artifact` accepte `artifact_reference` (ID ou nom exact), `listener_hash`, et un `hosted_filename` optionnel. `send_session_command` accepte `beacon_hash`, `listener_hash` et `command`. Pour les deux outils, le harness peut fournir `job_id` : il doit réutiliser le même identifiant et les mêmes arguments si la réponse initiale est perdue ou incertaine. Sans identifiant fourni, le client en génère un. L'état retourné est celui du reçu du serveur, notamment `queued`, `succeeded`, `failed` ou `outcome_unknown`. Utiliser `get_job` pour suivre le job et `read_job_output` pour lire sa sortie ; une commande `queued` n'est pas encore un résultat d'exécution.
 
@@ -59,6 +62,6 @@ Après une installation de release, le point d'entrée se trouve sous `<prefix>/
 
 ## Génération locale des droppers
 
-La génération des droppers utilise actuellement `DropperWorker(QObject)` dans `TerminalPanel.py`. Son exécution par MCP demandera un service de génération Python sans Qt et un emplacement de travail défini pour les fichiers produits.
+La génération passe par `LocalGenerationService`, partagé par l'UI et le MCP. Le `DropperWorker(QObject)` de l'UI sert d'adaptateur pour exécuter ce service hors du fil de l'interface.
 
 Les skills d'un harness seront définis sur les outils réellement disponibles après validation de cette tranche. Voir [l'inventaire des capacités du client](mcp-ui-capability-inventory.md) pour les autres fonctions et leurs dépendances à Qt.

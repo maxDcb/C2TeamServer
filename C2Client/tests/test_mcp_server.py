@@ -13,6 +13,7 @@ from mcp import Client, StdioServerParameters
 from C2Client.grpcClient import GrpcClient, TeamServerApi_pb2 as pb
 from C2Client.mcp_server import build_server
 from C2Client.module_discovery import DiscoveryError, DiscoveryErrorKind, DiscoveryResult
+from C2Client.local_generation_service import GenerateDropperResult, GenerationError, GenerationErrorKind
 
 
 class FakeTeamServerClient:
@@ -96,13 +97,16 @@ async def test_mcp_read_only_tools_use_teamserver_and_bound_results():
             "list_listeners", "list_sessions", "list_artifacts", "list_commands",
             "get_command_help", "list_modules", "list_jobs", "get_job", "read_job_output",
             "host_artifact", "send_session_command", "list_local_generators", "sync_local_generators",
+            "generate_local_dropper",
         }
         assert all(tool.annotations and tool.annotations.read_only_hint
                    for tool in tools.tools if tool.name not in {
-                       "host_artifact", "send_session_command", "sync_local_generators"})
+                       "host_artifact", "send_session_command", "sync_local_generators",
+                       "generate_local_dropper"})
         assert all(tool.annotations and not tool.annotations.read_only_hint
                    for tool in tools.tools if tool.name in {
-                       "host_artifact", "send_session_command", "sync_local_generators"})
+                       "host_artifact", "send_session_command", "sync_local_generators",
+                       "generate_local_dropper"})
         assert factory_calls == []  # Discovery works while TeamServer is unavailable.
 
         listeners = (await client.call_tool("list_listeners", {"limit": 1})).structured_content
@@ -184,6 +188,130 @@ async def test_mcp_local_discovery_uses_service_without_connecting_to_teamserver
 
 
 @pytest.mark.anyio
+async def test_mcp_generates_local_dropper_with_temporary_workspace_and_typed_result(capsys):
+    requests = []
+    workspaces = []
+    operations_seen = []
+
+    class FakeDiscoveryService:
+        def discover(self, request):
+            requests.append(request)
+            if request.directory.name == "DropperModules":
+                return DiscoveryResult((SimpleNamespace(__name__="Demo"),), (), ())
+            return DiscoveryResult((), (), ())
+
+    class FakeGenerationService:
+        def __init__(self, operations, droppers, shellcodes):
+            operations_seen.append((operations, droppers, shellcodes))
+
+        def generate(self, request):
+            print("generator diagnostic")
+            assert request.work_directory.is_dir()
+            workspaces.append(request.work_directory)
+            assert request.additional_args == ("--example",)
+            assert request.target_arch == "arm64"
+            return GenerateDropperResult("run payload", ("payload.exe",), "windows")
+
+    grpc_factory = mock.Mock(return_value=object())
+    async with Client(build_server(grpc_factory, discovery_service_factory=FakeDiscoveryService,
+                                   generation_service_factory=FakeGenerationService),
+                      raise_exceptions=True) as client:
+        result = (await client.call_tool("generate_local_dropper", {
+            "module": "demo", "download_listener_hash": "download", "beacon_listener_hash": "beacon",
+            "target_arch": "arm64", "additional_args": ["--example"],
+        })).structured_content
+
+    assert result == {
+        "ok": True, "module": "demo", "download_listener_hash": "download",
+        "beacon_listener_hash": "beacon", "execution_command": "run payload",
+        "hosted_files": ["payload.exe"], "target_os": "windows", "error": None,
+    }
+    assert len(requests) == 2 and all(not request.clone_missing for request in requests)
+    assert len(operations_seen) == 1
+    assert not workspaces[0].exists()
+    grpc_factory.assert_called_once()
+    captured = capsys.readouterr()
+    assert "generator diagnostic" not in captured.out
+    assert "generator diagnostic" in captured.err
+
+
+@pytest.mark.anyio
+async def test_mcp_generation_returns_service_failure_with_partial_uploads():
+    class FakeDiscoveryService:
+        def discover(self, request):
+            return DiscoveryResult((SimpleNamespace(__name__="Demo"),), (), ())
+
+    class FailedGenerationService:
+        def __init__(self, *_args):
+            pass
+
+        def generate(self, _request):
+            return GenerateDropperResult(hosted_files=("first.bin",), error=GenerationError(
+                GenerationErrorKind.UPLOAD, "second upload failed"))
+
+    async with Client(build_server(lambda: object(), discovery_service_factory=FakeDiscoveryService,
+                                   generation_service_factory=FailedGenerationService),
+                      raise_exceptions=True) as client:
+        result = (await client.call_tool("generate_local_dropper", {
+            "module": "Demo", "download_listener_hash": "download", "beacon_listener_hash": "beacon",
+        })).structured_content
+    assert result["ok"] is False
+    assert result["hosted_files"] == ["first.bin"]
+    assert result["error"] == {"kind": "upload", "message": "second upload failed"}
+
+
+@pytest.mark.anyio
+async def test_mcp_generation_runs_default_service_with_fake_teamserver():
+    class Demo:
+        @staticmethod
+        def generatePayloadsExploration(binary, binary_args, raw_shellcode, url, additional_args):
+            assert (binary, binary_args, raw_shellcode) == ("", "", "finalShellcode.bin")
+            assert url == "http://127.0.0.1:8080/uploads/"
+            Path("payload.bin").write_bytes(b"payload")
+            return ["payload.bin"], [], "run payload"
+
+    class Shellcode:
+        @staticmethod
+        def buildLoaderShellcode(beacon_file, _unused, beacon_arg, mode):
+            assert (beacon_file, beacon_arg, mode) == ("./Beacon-x64.exe", "127.0.0.1 8080 http", 3)
+            Path("finalShellcode.bin").write_bytes(b"shellcode")
+
+    class LocalDiscovery:
+        def discover(self, request):
+            modules = (Demo,) if request.directory.name == "DropperModules" else (Shellcode,)
+            return DiscoveryResult(modules, (), ())
+
+    class FakeGrpc:
+        def __init__(self):
+            self.uploads = []
+
+        def getListenerInfo(self, request):
+            return SimpleNamespace(status=pb.OK, type="http", address="127.0.0.1",
+                                   port="8080", download_uri="/uploads/", message="")
+
+        def getBeaconBinary(self, request):
+            assert request.target_arch == "x64"
+            return SimpleNamespace(status=pb.OK, data=b"beacon", message="")
+
+        def uploadListenerFile(self, request):
+            self.uploads.append((request.listener_hash, request.filename, request.data))
+            return SimpleNamespace(status=pb.OK, message="")
+
+    grpc_client = FakeGrpc()
+    async with Client(build_server(lambda: grpc_client, discovery_service_factory=LocalDiscovery),
+                      raise_exceptions=True) as client:
+        result = (await client.call_tool("generate_local_dropper", {
+            "module": "Demo", "download_listener_hash": "download", "beacon_listener_hash": "beacon",
+            "shellcode_generator": "Shellcode",
+        })).structured_content
+
+    assert result["ok"] is True
+    assert result["execution_command"] == "run payload"
+    assert result["hosted_files"] == ["payload.bin"]
+    assert grpc_client.uploads == [("download", "payload.bin", b"payload")]
+
+
+@pytest.mark.anyio
 async def test_invalid_mcp_arguments_are_rejected_before_connection():
     factory = mock.Mock()
     async with Client(build_server(factory), raise_exceptions=True) as client:
@@ -194,6 +322,9 @@ async def test_invalid_mcp_arguments_are_rejected_before_connection():
             ("list_modules", {"beacon_hash": "b", "listener_hash": ""}),
             ("list_local_generators", {"kind": "unknown"}),
             ("sync_local_generators", {"kind": "dropper", "limit": 101}),
+            ("generate_local_dropper", {"module": "", "download_listener_hash": "d", "beacon_listener_hash": "b"}),
+            ("generate_local_dropper", {"module": "Demo", "download_listener_hash": "d",
+                                        "beacon_listener_hash": "b", "target_arch": "wrong"}),
             ("list_jobs", {"page_size": 101}),
             ("read_job_output", {"job_id": "job-1", "max_bytes": 4097}),
             ("host_artifact", {"artifact_reference": "", "listener_hash": "listener"}),
@@ -316,3 +447,4 @@ async def test_stdio_entrypoint_exposes_tools_without_connecting_to_teamserver()
     assert "read_job_output" in names
     assert "list_local_generators" in names
     assert "sync_local_generators" in names
+    assert "generate_local_dropper" in names

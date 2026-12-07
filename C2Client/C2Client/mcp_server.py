@@ -6,8 +6,12 @@ The host starts this module over stdio. No Qt objects or LLM provider are loaded
 from __future__ import annotations
 
 import base64
+from contextlib import redirect_stdout
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
 from threading import Lock
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 import grpc
 from mcp.server import MCPServer
@@ -18,6 +22,9 @@ from .env import env_bool, env_int, env_value
 from .grpcClient import GrpcClient, TeamServerApi_pb2
 from .module_discovery import (
     GeneratorKind, ModuleDiscoveryService, default_discovery_request,
+)
+from .local_generation_service import (
+    GenerateDropperRequest, LocalGenerationService, normalize_windows_arch,
 )
 from .operations import TeamServerOperations
 
@@ -65,7 +72,9 @@ def _job_record(job: Any) -> dict[str, Any]:
 
 
 def build_server(client_factory: Callable[[], Any], *,
-                 discovery_service_factory: Callable[[], ModuleDiscoveryService] = ModuleDiscoveryService) -> MCPServer:
+                 discovery_service_factory: Callable[[], ModuleDiscoveryService] = ModuleDiscoveryService,
+                 generation_service_factory: Callable[[Any, Sequence[Any], Sequence[Any]], LocalGenerationService]
+                 | None = None) -> MCPServer:
     """Create the MCP server; connect to TeamServer only on the first tool call."""
     server = MCPServer("Exploration C2")
     client_lock = Lock()
@@ -91,7 +100,8 @@ def build_server(client_factory: Callable[[], Any], *,
         try:
             generator_kind = GeneratorKind(kind)
             request = default_discovery_request(generator_kind, clone_missing=clone_missing)
-            result = discovery_service_factory().discover(request)
+            with redirect_stdout(sys.stderr):
+                result = discovery_service_factory().discover(request)
         except ValueError as error:
             raise ToolError(f"Local module discovery request failed: {error}") from error
         records = [{"name": str(module.__name__)} for module in result.modules]
@@ -113,6 +123,56 @@ def build_server(client_factory: Callable[[], Any], *,
     def sync_local_generators(kind: str, offset: int = 0, limit: int = 50) -> dict[str, Any]:
         """Clone missing configured generators, then list installed modules and discovery errors."""
         return discover_local(kind, True, offset, limit)
+
+    @server.tool(annotations=PUBLISH)
+    def generate_local_dropper(module: str, download_listener_hash: str, beacon_listener_hash: str,
+                               target_arch: str = "x64", shellcode_generator: str = "donut",
+                               additional_args: list[str] | None = None) -> dict[str, Any]:
+        """Generate and host a local dropper using installed modules and a temporary workspace."""
+        if any(not isinstance(value, str) or not value.strip() for value in (
+                module, download_listener_hash, beacon_listener_hash, target_arch, shellcode_generator)):
+            raise ToolError("module, listener hashes, target_arch and shellcode_generator are required.")
+        if not normalize_windows_arch(target_arch):
+            raise ToolError("Unsupported target architecture.")
+        if additional_args is not None and (not isinstance(additional_args, list) or
+                                            any(not isinstance(arg, str) for arg in additional_args)):
+            raise ToolError("additional_args must contain only strings.")
+
+        discovery = discovery_service_factory()
+        with redirect_stdout(sys.stderr):
+            droppers = discovery.discover(default_discovery_request(GeneratorKind.DROPPER, clone_missing=False))
+            shellcodes = discovery.discover(default_discovery_request(GeneratorKind.SHELLCODE, clone_missing=False))
+        if not any(item.__name__.casefold() == module.casefold() for item in droppers.modules):
+            raise ToolError("Dropper module is not installed; call sync_local_generators first.")
+        if shellcode_generator.casefold() != "donut" and not any(
+                item.__name__.casefold() == shellcode_generator.casefold() for item in shellcodes.modules):
+            raise ToolError("Shellcode generator is not installed; call sync_local_generators first.")
+
+        operations = TeamServerOperations(get_client())
+        factory = generation_service_factory or LocalGenerationService
+        service = factory(operations, droppers.modules, shellcodes.modules)
+        with TemporaryDirectory(prefix="c2-local-generation-") as temporary:
+            with redirect_stdout(sys.stderr):
+                result = service.generate(GenerateDropperRequest(
+                    module=module,
+                    download_listener_hash=download_listener_hash,
+                    beacon_listener_hash=beacon_listener_hash,
+                    shellcode_generator=shellcode_generator,
+                    target_arch=target_arch,
+                    additional_args=tuple(additional_args or ()),
+                    work_directory=Path(temporary),
+                ))
+        return {
+            "ok": result.ok,
+            "module": module,
+            "download_listener_hash": download_listener_hash,
+            "beacon_listener_hash": beacon_listener_hash,
+            "execution_command": result.execution_command,
+            "hosted_files": list(result.hosted_files),
+            "target_os": result.target_os,
+            "error": ({"kind": result.error.kind.value, "message": result.error.message}
+                      if result.error else None),
+        }
 
     @server.tool(annotations=PUBLISH)
     def host_artifact(artifact_reference: str, listener_hash: str,

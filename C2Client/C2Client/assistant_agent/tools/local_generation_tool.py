@@ -78,7 +78,7 @@ class C2GenerateDropperTool:
                 "module": {"type": "string"},
                 "download_listener_hash": {"type": "string"},
                 "beacon_listener_hash": {"type": "string"},
-                "target_arch": {"type": "string", "enum": ["x64", "x86"]},
+                "target_arch": {"type": "string", "enum": ["x64", "x86", "arm64"]},
                 "shellcode_generator": {"type": "string"},
                 "additional_args": {"type": "array", "items": {"type": "string"}},
             }, "required": ["module", "download_listener_hash", "beacon_listener_hash"],
