@@ -1,4 +1,4 @@
-"""MCP protocol contract for the read-only TeamServer adapter."""
+"""MCP protocol contract for the TeamServer adapter."""
 
 from __future__ import annotations
 
@@ -93,8 +93,12 @@ async def test_mcp_read_only_tools_use_teamserver_and_bound_results():
         assert names == {
             "list_listeners", "list_sessions", "list_artifacts", "list_commands",
             "get_command_help", "list_modules", "list_jobs", "get_job", "read_job_output",
+            "host_artifact", "send_session_command",
         }
-        assert all(tool.annotations and tool.annotations.read_only_hint for tool in tools.tools)
+        assert all(tool.annotations and tool.annotations.read_only_hint
+                   for tool in tools.tools if tool.name not in {"host_artifact", "send_session_command"})
+        assert all(tool.annotations and not tool.annotations.read_only_hint
+                   for tool in tools.tools if tool.name in {"host_artifact", "send_session_command"})
         assert factory_calls == []  # Discovery works while TeamServer is unavailable.
 
         listeners = (await client.call_tool("list_listeners", {"limit": 1})).structured_content
@@ -148,10 +152,92 @@ async def test_invalid_mcp_arguments_are_rejected_before_connection():
             ("list_modules", {"beacon_hash": "b", "listener_hash": ""}),
             ("list_jobs", {"page_size": 101}),
             ("read_job_output", {"job_id": "job-1", "max_bytes": 4097}),
+            ("host_artifact", {"artifact_reference": "", "listener_hash": "listener"}),
+            ("send_session_command", {"beacon_hash": "beacon", "listener_hash": "listener",
+                                      "command": "  "}),
         ):
             result = await client.call_tool(name, arguments)
             assert result.is_error, name
     factory.assert_not_called()
+
+
+@pytest.mark.anyio
+async def test_mcp_host_artifact_reuses_harness_job_id_and_resolves_lost_response():
+    class HostClient:
+        def __init__(self):
+            self.requests = []
+
+        def hostArtifact(self, request):
+            self.requests.append(request)
+            raise OSError("response lost")
+
+        def getJobExecutionRecord(self, job_id):
+            assert job_id == "harness-host-1"
+            return pb.JobExecutionRecord(job_id=job_id, state="queued")
+
+    fake = HostClient()
+    async with Client(build_server(lambda: fake), raise_exceptions=True) as client:
+        arguments = {"artifact_reference": "artifact-1", "listener_hash": "listener-1",
+                     "hosted_filename": "payload.bin", "job_id": "harness-host-1"}
+        first = (await client.call_tool("host_artifact", arguments)).structured_content
+        second = (await client.call_tool("host_artifact", arguments)).structured_content
+
+    assert first == second == {"job_id": "harness-host-1", "state": "queued"}
+    assert len(fake.requests) == 2
+    assert all(request.job_id == "harness-host-1" and request.origin == "mcp"
+               and request.artifact_reference == "artifact-1"
+               and request.listener_hash == "listener-1"
+               and request.hosted_filename == "payload.bin" for request in fake.requests)
+
+
+@pytest.mark.anyio
+async def test_mcp_send_session_command_returns_receipt_without_loading_output():
+    class CommandClient:
+        def __init__(self):
+            self.submissions = []
+
+        def sendSessionCommandRecord(self, request, *, origin):
+            self.submissions.append((request, origin))
+            return pb.JobExecutionRecord(job_id=request.command_id, operation="session_command",
+                                         state="outcome_unknown", output_size=1000000)
+
+        def getJobOutputChunk(self, *_args):
+            pytest.fail("submission must not download job output")
+
+    fake = CommandClient()
+    async with Client(build_server(lambda: fake), raise_exceptions=True) as client:
+        receipt = (await client.call_tool("send_session_command", {
+            "beacon_hash": "beacon-1", "listener_hash": "listener-1",
+            "command": "whoami", "job_id": "harness-command-1",
+        })).structured_content
+
+    assert receipt == {"job_id": "harness-command-1", "state": "outcome_unknown"}
+    assert len(fake.submissions) == 1
+    request, origin = fake.submissions[0]
+    assert (request.command_id, request.session.beacon_hash, request.session.listener_hash,
+            request.command, origin) == (
+        "harness-command-1", "beacon-1", "listener-1", "whoami", "mcp",
+    )
+
+
+@pytest.mark.anyio
+async def test_mcp_send_session_command_preserves_job_id_when_outcome_is_uncertain():
+    class LostCommandClient:
+        def sendSessionCommandRecord(self, request, *, origin):
+            assert (request.command_id, origin) == ("harness-command-2", "mcp")
+            raise OSError("response lost")
+
+        def getJobExecutionRecord(self, job_id):
+            assert job_id == "harness-command-2"
+            raise OSError("lookup unavailable")
+
+    async with Client(build_server(LostCommandClient), raise_exceptions=True) as client:
+        receipt = (await client.call_tool("send_session_command", {
+            "beacon_hash": "beacon-1", "listener_hash": "listener-1",
+            "command": "whoami", "job_id": "harness-command-2",
+        })).structured_content
+
+    assert receipt == {"job_id": "harness-command-2", "state": "outcome_unknown"}
 
 
 def test_job_record_lookup_does_not_fetch_large_output():

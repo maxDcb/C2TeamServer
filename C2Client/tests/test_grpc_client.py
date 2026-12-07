@@ -306,6 +306,45 @@ def test_v2_job_submit_get_and_cursor(tmp_path, monkeypatch):
     assert stub.SubscribeJobEvents.call_args.args[0].after_event_id == 8
 
 
+def test_submit_job_record_does_not_fetch_output_chunks():
+    client = object.__new__(GrpcClient)
+    client.stub = mock.MagicMock()
+    client.metadata = []
+    client._audited_rpc = lambda _operation, call, _details: call()
+    record = TeamServerApi_pb2.JobExecutionRecord(
+        job_id="job-1", state="succeeded", output_size=1000000,
+    )
+    client.stub.SubmitJob.return_value = record
+
+    assert client.submitJobRecord("job-1", "session_command", '{}', origin="mcp") is record
+    assert client.stub.SubmitJob.call_args.args[0].job_id == "job-1"
+    client.stub.GetJobOutputChunk.assert_not_called()
+
+
+def test_session_command_record_uses_existing_job_payload():
+    client = object.__new__(GrpcClient)
+    client.stub = mock.MagicMock()
+    client.metadata = []
+    client._audited_rpc = lambda _operation, call, _details: call()
+    client.stub.SubmitJob.return_value = TeamServerApi_pb2.JobExecutionRecord(
+        job_id="command-1", state="queued",
+    )
+    command = TeamServerApi_pb2.SessionCommandRequest(
+        session=TeamServerApi_pb2.SessionSelector(beacon_hash="beacon", listener_hash="listener"),
+        command="whoami", command_id="command-1",
+    )
+
+    record = client.sendSessionCommandRecord(command, origin="mcp")
+
+    assert record.job_id == "command-1"
+    request = client.stub.SubmitJob.call_args.args[0]
+    assert (request.job_id, request.operation, request.input, request.origin) == (
+        "command-1", "session_command",
+        '{"beacon_hash":"beacon","listener_hash":"listener","command":"whoami"}', "mcp",
+    )
+    client.stub.GetJobOutputChunk.assert_not_called()
+
+
 def test_job_output_is_reassembled_from_server_chunks(tmp_path, monkeypatch):
     cert = tmp_path / "cert.crt"
     cert.write_text("cert")

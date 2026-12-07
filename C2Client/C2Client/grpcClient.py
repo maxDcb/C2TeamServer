@@ -459,18 +459,23 @@ class GrpcClient:
     def sendSessionCommand(self, command: Any, *, origin: str = "") -> Any:
         """Submit a session command through the durable V2 job API."""
 
+        job = self._complete_job_output(self.sendSessionCommandRecord(command, origin=origin))
+        return TeamServerApi_pb2.CommandAck(
+            status=TeamServerApi_pb2.KO if job.state == "failed" else TeamServerApi_pb2.OK,
+            command_id=job.job_id,
+            message=job.error_message,
+        )
+
+    def sendSessionCommandRecord(self, command: Any, *, origin: str = "") -> Any:
+        """Submit a session command and return its bounded job receipt."""
+
         payload = json.dumps({
             "beacon_hash": command.session.beacon_hash,
             "listener_hash": command.session.listener_hash,
             "command": command.command,
         }, separators=(",", ":"))
         job_args = (command.command_id or uuid.uuid4().hex, "session_command", payload)
-        job = self.submitJob(*job_args, origin=origin) if origin else self.submitJob(*job_args)
-        return TeamServerApi_pb2.CommandAck(
-            status=TeamServerApi_pb2.KO if job.state == "failed" else TeamServerApi_pb2.OK,
-            command_id=job.job_id,
-            message=job.error_message,
-        )
+        return self.submitJobRecord(*job_args, origin=origin)
 
     def streamSessionCommandResults(self, session: Any) -> Iterable[Any]:
         """Yield completed V2 jobs for a session, advancing the local event cursor."""
@@ -500,6 +505,10 @@ class GrpcClient:
             self._session_cursors[key] = cursor
 
     def submitJob(self, job_id: str, operation: str, input: str, *, origin: str = "") -> Any:
+        return self._complete_job_output(self.submitJobRecord(job_id, operation, input, origin=origin))
+
+    def submitJobRecord(self, job_id: str, operation: str, input: str, *, origin: str = "") -> Any:
+        """Submit a job and return its bounded receipt without fetching output chunks."""
         request = TeamServerApi_pb2.SubmitJobRequest(job_id=job_id, operation=operation, input=input, origin=origin)
         details = {"job_id": job_id, "operation": operation}
         if operation == "session_command":
@@ -510,11 +519,10 @@ class GrpcClient:
                                     if isinstance(payload.get(key), str)})
             except (ValueError, TypeError):
                 pass
-        job = self._audited_rpc("SubmitJob", lambda: self.stub.SubmitJob(
+        return self._audited_rpc("SubmitJob", lambda: self.stub.SubmitJob(
             request, metadata=self.metadata,
             timeout=env_int("C2_GRPC_JOB_TIMEOUT_SEC", 10, minimum=1),
         ), details)
-        return self._complete_job_output(job)
 
     def getJobExecution(self, job_id: str) -> Any:
         return self._complete_job_output(self.getJobExecutionRecord(job_id))

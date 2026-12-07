@@ -1,4 +1,4 @@
-"""Read-only MCP adapter for the TeamServer gRPC API.
+"""MCP adapter for the TeamServer gRPC API.
 
 The host starts this module over stdio. No Qt objects or LLM provider are loaded.
 """
@@ -20,6 +20,8 @@ from .operations import TeamServerOperations
 
 
 READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True)
+PUBLISH = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False)
+COMMAND = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False)
 
 
 def _validate_page(offset: int, limit: int) -> None:
@@ -79,6 +81,36 @@ def build_server(client_factory: Callable[[], Any]) -> MCPServer:
             raise ToolError(f"TeamServer RPC failed: {error.code().name}.") from error
         except (OSError, ValueError) as error:
             raise ToolError(f"TeamServer request failed: {error}") from error
+
+    @server.tool(annotations=PUBLISH)
+    def host_artifact(artifact_reference: str, listener_hash: str,
+                      hosted_filename: str = "", job_id: str = "") -> dict[str, str]:
+        """Host an existing artifact on a listener; reuse job_id to resolve uncertain submissions."""
+        if not artifact_reference.strip() or not listener_hash.strip() or (job_id and not job_id.strip()):
+            raise ToolError("artifact_reference and listener_hash are required; job_id cannot be blank.")
+
+        def submit(grpc_client: Any) -> dict[str, str]:
+            outcome = TeamServerOperations(grpc_client).host_artifact(
+                listener_hash, artifact_reference, hosted_filename,
+                job_id=job_id or None, origin="mcp",
+            )
+            return {"job_id": outcome.job_id, "state": outcome.state}
+        return read(submit)
+
+    @server.tool(annotations=COMMAND)
+    def send_session_command(beacon_hash: str, listener_hash: str, command: str,
+                             job_id: str = "") -> dict[str, str]:
+        """Submit a command to a session; use get_job and read_job_output to follow it."""
+        if not beacon_hash.strip() or not listener_hash.strip() or not command.strip() \
+                or (job_id and not job_id.strip()):
+            raise ToolError("beacon_hash, listener_hash and command are required; job_id cannot be blank.")
+
+        def submit(grpc_client: Any) -> dict[str, str]:
+            outcome = TeamServerOperations(grpc_client).send_session_command(
+                beacon_hash, listener_hash, command, job_id=job_id or None, origin="mcp",
+            )
+            return {"job_id": outcome.job_id, "state": outcome.state}
+        return read(submit)
 
     @server.tool(annotations=READ_ONLY)
     def list_listeners(offset: int = 0, limit: int = 50) -> dict[str, Any]:
@@ -269,7 +301,7 @@ def build_server(client_factory: Callable[[], Any]) -> MCPServer:
 
 
 def main() -> None:
-    """Run the read-only adapter over stdio using the usual C2 environment."""
+    """Run the MCP adapter over stdio using the usual C2 environment."""
     server = build_server(lambda: GrpcClient(
         env_value("C2_IP", "127.0.0.1"),
         env_int("C2_PORT", 50051, minimum=1, maximum=65535),

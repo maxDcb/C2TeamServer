@@ -92,7 +92,8 @@ class TeamServerOperations:
         return self.grpc_client.deleteCredential(credential_id)
 
     def get_operation(self, job_id: str) -> OperationOutcome:
-        return _outcome(self.grpc_client.getJobExecution(job_id))
+        lookup = getattr(self.grpc_client, "getJobExecutionRecord", None)
+        return _outcome(lookup(job_id) if lookup is not None else self.grpc_client.getJobExecution(job_id))
 
     def _submit(self, job_id: str, send: Any) -> OperationOutcome:
         try:
@@ -122,6 +123,18 @@ class TeamServerOperations:
             origin=origin,
         )
         return self._submit(operation_id, lambda: self.grpc_client.hostArtifact(request))
+
+    def send_session_command(self, beacon_hash: str, listener_hash: str, command: str, *,
+                             job_id: str | None = None, origin: str = "terminal") -> OperationOutcome:
+        operation_id = job_id or uuid4().hex
+        request = TeamServerApi_pb2.SessionCommandRequest(
+            session=TeamServerApi_pb2.SessionSelector(
+                beacon_hash=beacon_hash, listener_hash=listener_hash,
+            ),
+            command=command, command_id=operation_id,
+        )
+        return self._submit(operation_id, lambda: self.grpc_client.sendSessionCommandRecord(
+            request, origin=origin))
 
     def control_socks(self, action: str, beacon_hash: str = "", *,
                       job_id: str | None = None, origin: str = "terminal") -> OperationOutcome:

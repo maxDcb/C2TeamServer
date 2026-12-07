@@ -1,6 +1,6 @@
 # Serveur MCP local du client Exploration C2
 
-Le point d'entrée `c2mcp` expose une première interface MCP en lecture seule sur l'API gRPC du TeamServer. Un harness lance ce programme comme sous-processus `stdio` ; l'UI Qt et l'assistant intégré n'ont pas besoin d'être ouverts. Le serveur MCP ne choisit pas de modèle LLM et ne demande aucune clé de fournisseur LLM.
+Le point d'entrée `c2mcp` expose une interface MCP sur l'API gRPC du TeamServer. Un harness lance ce programme comme sous-processus `stdio` ; l'UI Qt et l'assistant intégré n'ont pas besoin d'être ouverts. Le serveur MCP ne choisit pas de modèle LLM et ne demande aucune clé de fournisseur LLM.
 
 ## Capacités disponibles
 
@@ -15,8 +15,12 @@ Le point d'entrée `c2mcp` expose une première interface MCP en lecture seule s
 | `list_jobs` | Page de jobs durables selon le curseur du TeamServer. |
 | `get_job` | État et métadonnées d'un job, sans charger toute sa sortie. |
 | `read_job_output` | Au plus 4 Kio de sortie par appel, avec un décalage et les octets exacts en base64. |
+| `host_artifact` | Héberge un artefact existant sur un listener explicite ; renvoie `job_id` et `state`. |
+| `send_session_command` | Soumet une commande à une session désignée par `beacon_hash` et `listener_hash` ; renvoie `job_id` et `state`. |
 
-Les listes d'inventaire acceptent `offset` et `limit` (1 à 100), et renvoient `next_offset` lorsqu'une autre page existe. `list_jobs` reprend `next_created_at` et `next_job_id` du TeamServer. `read_job_output` renvoie `next_offset`, `total_size` et `complete` pour lire une sortie par morceaux. Aucun de ces outils ne modifie l'état du C2.
+Les listes d'inventaire acceptent `offset` et `limit` (1 à 100), et renvoient `next_offset` lorsqu'une autre page existe. `list_jobs` reprend `next_created_at` et `next_job_id` du TeamServer. `read_job_output` renvoie `next_offset`, `total_size` et `complete` pour lire une sortie par morceaux.
+
+`host_artifact` accepte `artifact_reference` (ID ou nom exact), `listener_hash`, et un `hosted_filename` optionnel. `send_session_command` accepte `beacon_hash`, `listener_hash` et `command`. Pour les deux outils, le harness peut fournir `job_id` : il doit réutiliser le même identifiant et les mêmes arguments si la réponse initiale est perdue ou incertaine. Sans identifiant fourni, le client en génère un. L'état retourné est celui du reçu du serveur, notamment `queued`, `succeeded`, `failed` ou `outcome_unknown`. Utiliser `get_job` pour suivre le job et `read_job_output` pour lire sa sortie ; une commande `queued` n'est pas encore un résultat d'exécution.
 
 ## Lancement depuis le dépôt
 
@@ -51,9 +55,8 @@ Après une installation de release, le point d'entrée se trouve sous `<prefix>/
 
 ## Tranche de développement suivante
 
-La prochaine tranche comprendra **l'hébergement d'un artefact** et **la génération locale des droppers** :
+La prochaine tranche comprendra **la génération locale des droppers** :
 
-1. `hostArtifact` existe déjà comme opération gRPC avec identifiant de job durable. Son outil MCP devra accepter un artefact existant et un listener explicite, puis restituer l'état et l'identifiant du job.
-2. La génération des droppers utilise actuellement `DropperWorker(QObject)` et le registre de modules de `TerminalPanel.py`. La logique devra être extraite dans un service Python sans Qt, appelé ensuite par l'UI et par le MCP. Le lieu des fichiers temporaires et des modules installés devra être défini pour le processus MCP.
+La génération des droppers utilise actuellement `DropperWorker(QObject)` et le registre de modules de `TerminalPanel.py`. La logique devra être extraite dans un service Python sans Qt, appelé ensuite par l'UI et par le MCP. Le lieu des fichiers temporaires et des modules installés devra être défini pour le processus MCP.
 
-Ces deux capacités ne font pas partie des outils du premier MCP. Les skills d'un harness seront définis sur les outils réellement disponibles après validation de cette tranche. Voir [l'inventaire des capacités du client](mcp-ui-capability-inventory.md) pour les autres fonctions et leurs dépendances à Qt.
+Les skills d'un harness seront définis sur les outils réellement disponibles après validation de cette tranche. Voir [l'inventaire des capacités du client](mcp-ui-capability-inventory.md) pour les autres fonctions et leurs dépendances à Qt.
