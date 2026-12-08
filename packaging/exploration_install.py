@@ -274,7 +274,7 @@ def release_root(bundle: Path | None, version: str | None, temporary: Path) -> P
 def validate_release(root: Path, server: bool, client: bool) -> None:
     if server:
         for name in ("TeamServer/TeamServer", "TeamServer/TeamServerConfig.json",
-                     "TeamServerModules", "CommandSpecs"):
+                     "TeamServerModules", "CommandSpecs", "BundledTools/Any/any/rdm.dll"):
             if not (root / name).exists():
                 fail(f"Release is missing {name}.")
     if client:
@@ -321,7 +321,7 @@ def install_server(root: Path, prefix: Path, args: argparse.Namespace) -> str | 
         shutil.rmtree(staged)
     release = staged / "Release"
     release.mkdir(parents=True)
-    for name in ("TeamServer", "TeamServerModules", "CommandSpecs",
+    for name in ("TeamServer", "TeamServerModules", "CommandSpecs", "BundledTools",
                  "LinuxBeacons", "LinuxModules", "WindowsBeacons", "WindowsModules"):
         source = root / name
         if source.is_dir():
@@ -338,6 +338,14 @@ def install_server(root: Path, prefix: Path, args: argparse.Namespace) -> str | 
     config_dir = server / "config"
     config_dir.mkdir(parents=True, exist_ok=True)
     (server / "data").mkdir(parents=True, exist_ok=True)
+    bundled_runner = root / "BundledTools" / "Any" / "any" / "rdm.dll"
+    installed_runner = server / "data" / "Tools" / "Any" / "any" / "rdm.dll"
+    if not bundled_runner.is_file():
+        fail(f"Missing bundled PowerShell runner: {bundled_runner}")
+    installed_runner.parent.mkdir(parents=True, exist_ok=True)
+    if not installed_runner.exists():
+        shutil.copy2(bundled_runner, installed_runner)
+        installed_runner.chmod(0o644)
     create_tls(config_dir / "tls", args.hostname, args.tls_cert, args.tls_key, args.ca_cert)
     config_file = config_dir / "TeamServerConfig.json"
     if not config_file.exists():

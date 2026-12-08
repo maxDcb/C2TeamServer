@@ -31,6 +31,8 @@ def _release(root: Path, marker: str) -> Path:
     (server / "auth_credentials.json").write_text("stale build users", encoding="utf-8")
     (root / "TeamServerModules").mkdir()
     (root / "CommandSpecs").mkdir()
+    (root / "BundledTools" / "Any" / "any").mkdir(parents=True)
+    (root / "BundledTools" / "Any" / "any" / "rdm.dll").write_bytes(marker.encode())
     return root
 
 
@@ -64,6 +66,9 @@ def test_server_install_and_update_preserve_state(tmp_path: Path, monkeypatch, c
     assert credentials_path.stat().st_mode & 0o077 == 0
     assert not (prefix / "server" / "app" / "Release" / "TeamServer" / "server.key").exists()
     assert not (prefix / "server" / "app" / "Release" / "TeamServer" / "auth_credentials.json").exists()
+    runner = prefix / "server" / "data" / "Tools" / "Any" / "any" / "rdm.dll"
+    assert runner.read_bytes() == b"first"
+    runner.write_bytes(b"operator-managed")
     original_credentials = credentials_path.read_bytes()
     original_certificate = certificate_path.read_bytes()
 
@@ -78,6 +83,7 @@ def test_server_install_and_update_preserve_state(tmp_path: Path, monkeypatch, c
     assert credentials_path.read_bytes() == original_credentials
     assert certificate_path.read_bytes() == original_certificate
     assert database.read_bytes() == b"persistent data"
+    assert runner.read_bytes() == b"operator-managed"
     assert "second" in (prefix / "server" / "app" / "Release" / "TeamServer" / "TeamServer").read_text()
 
     failed_release = _release(tmp_path / "failed", "failed")

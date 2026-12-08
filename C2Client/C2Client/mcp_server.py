@@ -6,6 +6,7 @@ The host starts this module over stdio. No Qt objects or LLM provider are loaded
 from __future__ import annotations
 
 import base64
+import json
 import math
 from contextlib import redirect_stdout
 from hashlib import sha256
@@ -95,7 +96,8 @@ def _session_ack(ack: Any) -> dict[str, Any]:
     }
 
 
-def _session_record(item: Any, stale_after_seconds: int) -> dict[str, Any]:
+def _session_record(item: Any, stale_after_seconds: float,
+                    expected_checkin_seconds: float = 0) -> dict[str, Any]:
     state = _enum_name(TeamServerApi_pb2.SessionState, item.state)
     try:
         proof_age = float(item.last_proof_of_life)
@@ -133,6 +135,9 @@ def _session_record(item: Any, stale_after_seconds: int) -> dict[str, Any]:
         "archived": bool(item.archived),
         "last_seen_at_ms": int(item.last_seen_at_ms),
         "proof_age_seconds": proof_age,
+        "stale_after_seconds": stale_after_seconds,
+        "missed_proofs_estimate": int(proof_age / (expected_checkin_seconds * 1.2))
+        if proof_age is not None and expected_checkin_seconds > 0 else None,
         "liveness": liveness,
     }
 
@@ -141,6 +146,20 @@ def _artifact_filter(query: Any) -> dict[str, str]:
     return {key: str(getattr(query, key)) for key in (
         "category", "scope", "platform", "arch", "name_contains", "target", "runtime", "format",
     ) if getattr(query, key)}
+
+
+def _verified_artifact(operations: TeamServerOperations, artifact_id: str) -> tuple[Any, bytes, str]:
+    artifact = operations.download_artifact(artifact_id)
+    if artifact.status != TeamServerApi_pb2.OK:
+        raise ToolError(str(artifact.message or "Artifact could not be downloaded."))
+    data = bytes(artifact.data)
+    digest = sha256(data).hexdigest()
+    query = TeamServerApi_pb2.ArtifactQuery(name_contains=str(artifact.name))
+    summary = next((item for item in operations.list_artifacts(query)
+                    if item.artifact_id == artifact_id), None)
+    if summary is None or summary.sha256 != digest or summary.size != len(data):
+        raise ToolError("Artifact size or SHA-256 does not match the TeamServer catalog.")
+    return artifact, data, digest
 
 
 def _validate_listener(listener_type: str, ip: str, port: int, domain: str,
@@ -320,7 +339,7 @@ def build_server(client_factory: Callable[[], Any], *,
 
     @server.tool(annotations=COMMAND)
     def control_socks(action: str, beacon_hash: str = "", job_id: str = "") -> dict[str, str]:
-        """Start, stop, bind or unbind the TeamServer SOCKS bridge."""
+        """Start, stop, bind or unbind SOCKS. For fast bind, first send 'sleep 0' to the selected beacon and wait for its job; restore the prior sleep after unbind."""
         if (not isinstance(action, str) or action not in {"start", "stop", "bind", "unbind"}
                 or not isinstance(beacon_hash, str) or (action == "bind") != bool(beacon_hash.strip())
                 or not isinstance(job_id, str) or (job_id and not job_id.strip())):
@@ -375,16 +394,24 @@ def build_server(client_factory: Callable[[], Any], *,
 
     @server.tool(annotations=READ_ONLY)
     def list_sessions(include_history: bool = False, offset: int = 0, limit: int = 50,
-                      stale_after_seconds: int = 30) -> dict[str, Any]:
-        """List sessions with proof age. suspected_lost means no proof within the chosen threshold, not confirmed death."""
+                      stale_after_seconds: int = 30, expected_checkin_seconds: float = 0,
+                      missed_proofs: int = 3) -> dict[str, Any]:
+        """List proof age and liveness. Set expected_checkin_seconds to flag several missed polls; suspected_lost is not confirmed death."""
         _validate_page(offset, limit)
         if isinstance(stale_after_seconds, bool) or not isinstance(stale_after_seconds, int) \
                 or not 1 <= stale_after_seconds <= 86400:
             raise ToolError("stale_after_seconds must be an integer between 1 and 86400.")
+        if isinstance(expected_checkin_seconds, bool) or not isinstance(expected_checkin_seconds, (int, float)) \
+                or not math.isfinite(expected_checkin_seconds) or not 0 <= expected_checkin_seconds <= 86400 \
+                or isinstance(missed_proofs, bool) or not isinstance(missed_proofs, int) \
+                or not 2 <= missed_proofs <= 20:
+            raise ToolError("expected_checkin_seconds must be 0–86400 and missed_proofs must be 2–20.")
+        threshold = (float(expected_checkin_seconds) * 1.2 * missed_proofs
+                     if expected_checkin_seconds else float(stale_after_seconds))
         def fetch(grpc_client: Any) -> dict[str, Any]:
             operations = TeamServerOperations(grpc_client)
             sessions = operations.list_session_history() if include_history else operations.list_sessions()
-            records = [_session_record(item, stale_after_seconds) for item in sessions]
+            records = [_session_record(item, threshold, float(expected_checkin_seconds)) for item in sessions]
             return _page(records, offset, limit, "sessions")
         return read(fetch)
 
@@ -431,6 +458,69 @@ def build_server(client_factory: Callable[[], Any], *,
                 "sha256": str(item.sha256),
             } for item in artifacts]
             return _page(records, offset, limit, "artifacts")
+        return read(fetch)
+
+    @server.tool(annotations=READ_ONLY)
+    def download_artifact(artifact_id: str, offset: int = 0,
+                          max_bytes: int = 4096) -> dict[str, Any]:
+        """Read an artifact as base64 chunks; verify the complete payload against the catalog SHA-256."""
+        if not isinstance(artifact_id, str) or not artifact_id.strip() \
+                or isinstance(offset, bool) or not isinstance(offset, int) or offset < 0 \
+                or isinstance(max_bytes, bool) or not isinstance(max_bytes, int) \
+                or not 1 <= max_bytes <= 4096:
+            raise ToolError("artifact_id, nonnegative offset and max_bytes 1–4096 are required.")
+        source_id = artifact_id.strip()
+
+        def fetch(grpc_client: Any) -> dict[str, Any]:
+            operations = TeamServerOperations(grpc_client)
+            artifact, data, digest = _verified_artifact(operations, source_id)
+            if offset > len(data):
+                raise ToolError("offset exceeds artifact size.")
+            chunk = data[offset:offset + max_bytes]
+            next_offset = min(offset + len(chunk), len(data))
+            return {
+                "artifact_id": source_id,
+                "name": str(artifact.name),
+                "offset": offset,
+                "next_offset": next_offset,
+                "total_size": len(data),
+                "complete": next_offset >= len(data),
+                "sha256": digest,
+                "data_base64": base64.b64encode(chunk).decode("ascii"),
+            }
+        return read(fetch)
+
+    @server.tool(annotations=PUBLISH)
+    def download_artifact_to_file(artifact_id: str, destination_file: str) -> dict[str, Any]:
+        """Download and SHA-256 verify an artifact into a new absolute file on the MCP host; never overwrite."""
+        if not isinstance(artifact_id, str) or not artifact_id.strip() \
+                or not isinstance(destination_file, str) or not destination_file.strip():
+            raise ToolError("artifact_id and destination_file are required.")
+        destination = Path(destination_file).expanduser()
+        if not destination.is_absolute() or not destination.parent.is_dir():
+            raise ToolError("destination_file must be an absolute path in an existing directory.")
+        source_id = artifact_id.strip()
+
+        def fetch(grpc_client: Any) -> dict[str, Any]:
+            operations = TeamServerOperations(grpc_client)
+            artifact, data, digest = _verified_artifact(operations, source_id)
+            created = False
+            try:
+                with destination.open("xb") as output:
+                    created = True
+                    output.write(data)
+            except OSError:
+                if created:
+                    destination.unlink(missing_ok=True)
+                raise
+            return {
+                "ok": True,
+                "artifact_id": source_id,
+                "name": str(artifact.name),
+                "destination_file": str(destination),
+                "size": len(data),
+                "sha256": digest,
+            }
         return read(fetch)
 
     @server.tool(annotations=PUBLISH)
@@ -612,11 +702,42 @@ def build_server(client_factory: Callable[[], Any], *,
         return read(fetch)
 
     @server.tool(annotations=READ_ONLY)
-    def get_job(job_id: str) -> dict[str, Any]:
-        """Read one durable job's status and metadata without loading its full output."""
-        if not job_id.strip():
-            raise ToolError("job_id is required.")
-        return read(lambda grpc_client: _job_record(grpc_client.getJobExecutionRecord(job_id)))
+    def get_job(job_id: str, stale_after_seconds: int = 30) -> dict[str, Any]:
+        """Read a job; queued session commands show when a missing beacon makes a reply unlikely. succeeded means a response arrived, not that its output reports success."""
+        if not isinstance(job_id, str) or not job_id.strip() \
+                or isinstance(stale_after_seconds, bool) or not isinstance(stale_after_seconds, int) \
+                or not 1 <= stale_after_seconds <= 86400:
+            raise ToolError("job_id and stale_after_seconds between 1 and 86400 are required.")
+
+        def fetch(grpc_client: Any) -> dict[str, Any]:
+            job = grpc_client.getJobExecutionRecord(job_id.strip())
+            result = _job_record(job)
+            if job.state != "queued" or job.operation != "session_command":
+                return result
+            try:
+                route = json.loads(job.normalized_input)
+                beacon_hash = route["beacon_hash"]
+                listener_hash = route["listener_hash"]
+            except (ValueError, KeyError, TypeError):
+                result["response_outlook"] = "unknown"
+                return result
+            session = next((item for item in TeamServerOperations(grpc_client).list_sessions()
+                            if item.beacon_hash == beacon_hash
+                            and item.listener_hash == listener_hash), None)
+            if session is None:
+                result["response_outlook"] = "route_missing"
+                return result
+            health = _session_record(session, stale_after_seconds)
+            result["route_liveness"] = health["liveness"]
+            result["proof_age_seconds"] = health["proof_age_seconds"]
+            if health["liveness"] in {"suspected_lost", "stopped", "archived"}:
+                result["response_outlook"] = "unlikely_while_stale"
+            elif health["liveness"] == "responsive":
+                result["response_outlook"] = "pending"
+            else:
+                result["response_outlook"] = "unknown"
+            return result
+        return read(fetch)
 
     @server.tool(annotations=READ_ONLY)
     def read_job_output(job_id: str, offset: int = 0, max_bytes: int = 4096,

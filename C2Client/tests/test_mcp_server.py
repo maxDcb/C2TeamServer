@@ -96,7 +96,9 @@ async def test_mcp_read_only_tools_use_teamserver_and_bound_results():
         names = {tool.name for tool in tools.tools}
         assert names == {
             "list_listeners", "add_listener", "stop_listener", "list_sessions", "list_artifacts", "list_commands",
-            "stop_session", "control_socks", "upload_artifact", "install_tool", "delete_artifact",
+            "stop_session", "control_socks", "upload_artifact", "download_artifact",
+            "download_artifact_to_file",
+            "install_tool", "delete_artifact",
             "get_command_help", "list_modules", "list_jobs", "get_job", "read_job_output",
             "host_artifact", "send_session_command", "list_local_generators", "sync_local_generators",
             "generate_local_dropper",
@@ -105,12 +107,14 @@ async def test_mcp_read_only_tools_use_teamserver_and_bound_results():
                    for tool in tools.tools if tool.name not in {
                        "host_artifact", "send_session_command", "sync_local_generators",
                        "generate_local_dropper", "add_listener", "stop_listener", "stop_session",
-                       "control_socks", "upload_artifact", "install_tool", "delete_artifact"})
+                       "control_socks", "upload_artifact", "download_artifact_to_file",
+                       "install_tool", "delete_artifact"})
         assert all(tool.annotations and not tool.annotations.read_only_hint
                    for tool in tools.tools if tool.name in {
                        "host_artifact", "send_session_command", "sync_local_generators",
                        "generate_local_dropper", "add_listener", "stop_listener", "stop_session",
-                       "control_socks", "upload_artifact", "install_tool", "delete_artifact"})
+                       "control_socks", "upload_artifact", "download_artifact_to_file",
+                       "install_tool", "delete_artifact"})
         assert factory_calls == []  # Discovery works while TeamServer is unavailable.
 
         listeners = (await client.call_tool("list_listeners", {"limit": 1})).structured_content
@@ -237,6 +241,15 @@ async def test_mcp_session_liveness_is_a_suspicion_and_windows_output_can_be_dec
             "stale_after_seconds": 60,
         })).structured_content["sessions"]
         assert threshold[1]["liveness"] == "responsive"
+        missed = (await client.call_tool("list_sessions", {
+            "expected_checkin_seconds": 10, "missed_proofs": 3,
+        })).structured_content["sessions"]
+        assert missed[1]["liveness"] == "responsive"
+        assert missed[1]["missed_proofs_estimate"] == 2
+        missed = (await client.call_tool("list_sessions", {
+            "expected_checkin_seconds": 5, "missed_proofs": 3,
+        })).structured_content["sessions"]
+        assert missed[1]["liveness"] == "suspected_lost"
         undecoded = (await client.call_tool("read_job_output", {"job_id": "job"})).structured_content
         assert "text" not in undecoded
         assert "text_decode_error" in undecoded
@@ -245,6 +258,27 @@ async def test_mcp_session_liveness_is_a_suspicion_and_windows_output_can_be_dec
         })).structured_content
         assert decoded["text"] == "utilisateurs authentifiés"
         assert decoded["text_encoding"] == "cp1252"
+
+
+@pytest.mark.anyio
+async def test_mcp_queued_job_reports_stale_route_without_changing_durable_state():
+    class JobClient:
+        def getJobExecutionRecord(self, job_id):
+            return pb.JobExecutionRecord(
+                job_id=job_id, operation="session_command", state="queued",
+                normalized_input='{"beacon_hash":"beacon","listener_hash":"listener","command":"whoami"}',
+            )
+
+        def listSessions(self):
+            return [pb.Session(beacon_hash="beacon", listener_hash="listener",
+                               state=pb.SESSION_STATE_RUNNING, last_proof_of_life="2400")]
+
+    async with Client(build_server(JobClient), raise_exceptions=True) as client:
+        result = (await client.call_tool("get_job", {"job_id": "job-1"})).structured_content
+    assert result["state"] == "queued"
+    assert result["route_liveness"] == "suspected_lost"
+    assert result["proof_age_seconds"] == 2400.0
+    assert result["response_outlook"] == "unlikely_while_stale"
 
 
 @pytest.mark.anyio
@@ -444,6 +478,91 @@ async def test_mcp_upload_and_delete_artifact_return_ack_and_exact_id(tmp_path):
     assert rejected == {"ok": False, "message": "Artifact is protected.", "artifact_id": "protected"}
     assert fake.uploads == [("renamed.bin", b"sample-data", "windows", "x64")]
     assert fake.deletes == ["artifact-new", "protected"]
+
+
+@pytest.mark.anyio
+async def test_mcp_download_artifact_returns_verified_base64_chunks():
+    import hashlib
+
+    payload = b"binary\x00data"
+    digest = hashlib.sha256(payload).hexdigest()
+
+    class ArtifactClient:
+        def __init__(self):
+            self.downloads = []
+
+        def downloadArtifact(self, artifact_id):
+            self.downloads.append(artifact_id)
+            return pb.ArtifactContent(status=pb.OK, artifact_id=artifact_id,
+                                      name="capture.bin", data=payload)
+
+        def listArtifacts(self, query):
+            assert query.name_contains == "capture.bin"
+            return [pb.ArtifactSummary(artifact_id="a-1", name="capture.bin",
+                                       size=len(payload), sha256=digest)]
+
+    fake = ArtifactClient()
+    async with Client(build_server(lambda: fake), raise_exceptions=True) as client:
+        first = (await client.call_tool("download_artifact", {
+            "artifact_id": " a-1 ", "max_bytes": 6,
+        })).structured_content
+        second = (await client.call_tool("download_artifact", {
+            "artifact_id": "a-1", "offset": first["next_offset"], "max_bytes": 6,
+        })).structured_content
+    assert first == {"artifact_id": "a-1", "name": "capture.bin", "offset": 0,
+                     "next_offset": 6, "total_size": len(payload), "complete": False,
+                     "sha256": digest, "data_base64": "YmluYXJ5"}
+    assert second["data_base64"] == "AGRhdGE="
+    assert second["complete"] is True
+    assert second["next_offset"] == len(payload)
+    assert fake.downloads == ["a-1", "a-1"]
+
+
+@pytest.mark.anyio
+async def test_mcp_download_artifact_rejects_catalog_mismatch():
+    class ArtifactClient:
+        def downloadArtifact(self, artifact_id):
+            return pb.ArtifactContent(status=pb.OK, artifact_id=artifact_id,
+                                      name="capture.bin", data=b"wrong")
+
+        def listArtifacts(self, query):
+            return [pb.ArtifactSummary(artifact_id="a-1", name="capture.bin",
+                                       size=5, sha256="incorrect")]
+
+    async with Client(build_server(ArtifactClient), raise_exceptions=True) as client:
+        result = await client.call_tool("download_artifact", {"artifact_id": "a-1"})
+        assert result.is_error
+
+
+@pytest.mark.anyio
+async def test_mcp_download_artifact_to_file_verifies_and_never_overwrites(tmp_path):
+    import hashlib
+
+    payload = b"large-binary\x00payload"
+    digest = hashlib.sha256(payload).hexdigest()
+
+    class ArtifactClient:
+        def downloadArtifact(self, artifact_id):
+            return pb.ArtifactContent(status=pb.OK, artifact_id=artifact_id,
+                                      name="capture.bin", data=payload)
+
+        def listArtifacts(self, query):
+            return [pb.ArtifactSummary(artifact_id="a-1", name="capture.bin",
+                                       size=len(payload), sha256=digest)]
+
+    destination = tmp_path / "capture.bin"
+    async with Client(build_server(ArtifactClient), raise_exceptions=True) as client:
+        saved = (await client.call_tool("download_artifact_to_file", {
+            "artifact_id": "a-1", "destination_file": str(destination),
+        })).structured_content
+        repeated = await client.call_tool("download_artifact_to_file", {
+            "artifact_id": "a-1", "destination_file": str(destination),
+        })
+    assert saved == {"ok": True, "artifact_id": "a-1", "name": "capture.bin",
+                     "destination_file": str(destination), "size": len(payload), "sha256": digest}
+    assert destination.read_bytes() == payload
+    assert repeated.is_error
+    assert destination.read_bytes() == payload
 
 
 @pytest.mark.anyio
@@ -668,12 +787,18 @@ async def test_invalid_mcp_arguments_are_rejected_before_connection():
             ("stop_listener", {"listener_hash": "  "}),
             ("list_sessions", {"offset": -1}),
             ("list_sessions", {"stale_after_seconds": 0}),
+            ("list_sessions", {"expected_checkin_seconds": -1}),
+            ("list_sessions", {"missed_proofs": 1}),
             ("stop_session", {"beacon_hash": "beacon", "listener_hash": "  "}),
             ("control_socks", {"action": "invalid"}),
             ("control_socks", {"action": "bind"}),
             ("control_socks", {"action": "stop", "beacon_hash": "beacon"}),
             ("control_socks", {"action": "start", "job_id": "  "}),
             ("upload_artifact", {"source_file": "relative/file.bin"}),
+            ("download_artifact", {"artifact_id": "  "}),
+            ("download_artifact", {"artifact_id": "a", "offset": -1}),
+            ("download_artifact", {"artifact_id": "a", "max_bytes": 4097}),
+            ("download_artifact_to_file", {"artifact_id": "a", "destination_file": "relative.bin"}),
             ("install_tool", {"artifact_id": " ", "filename": "tool.exe"}),
             ("install_tool", {"artifact_id": "artifact", "filename": "../tool.exe"}),
             ("install_tool", {"artifact_id": "artifact", "filename": "tool name.exe"}),
@@ -687,6 +812,7 @@ async def test_invalid_mcp_arguments_are_rejected_before_connection():
             ("generate_local_dropper", {"module": "Demo", "download_listener_hash": "d",
                                         "beacon_listener_hash": "b", "target_arch": "wrong"}),
             ("list_jobs", {"page_size": 101}),
+            ("get_job", {"job_id": "a", "stale_after_seconds": 0}),
             ("read_job_output", {"job_id": "job-1", "max_bytes": 4097}),
             ("read_job_output", {"job_id": "job-1", "text_encoding": "unknown"}),
             ("host_artifact", {"artifact_reference": "", "listener_hash": "listener"}),

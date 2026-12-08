@@ -33,6 +33,8 @@ def _seed_base_release(root: Path) -> None:
     for filename in validate_release.EXPECTED_COMMAND_SPECS_MODULES:
         _write_file(root / "CommandSpecs" / "modules" / filename, "{}")
 
+    _write_file(root / "BundledTools" / "Any" / "any" / "rdm.dll")
+
     _write_file(root / "Client" / "README.md")
     _write_file(root / "Client" / "pyproject.toml")
     _write_file(root / "Client" / "uv.lock")

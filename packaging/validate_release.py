@@ -303,6 +303,8 @@ def validate_base_release(release_root: Path) -> None:
             + ", ".join(packaged_data_roots)
         )
 
+    _require_non_empty_file(release_root / "BundledTools" / "Any" / "any" / "rdm.dll")
+
     _require_directory_exact(modules_root, EXPECTED_TEAMSERVER_MODULES)
 
     for spec in EXPECTED_COMMAND_SPECS_COMMON:

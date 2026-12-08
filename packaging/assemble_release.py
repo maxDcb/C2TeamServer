@@ -123,6 +123,11 @@ def assemble_release(source_root: Path, build_root: Path, output_root: Path) -> 
     _copytree(teamserver_root, output_root / "TeamServer")
     _copytree(modules_root, output_root / "TeamServerModules")
     _copytree(command_specs_root, output_root / "CommandSpecs")
+    bundled_tools = output_root / "BundledTools" / "Any" / "any"
+    bundled_tools.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(source_root / "core" / "modules" / "PwSh" / "PowerShellRunner" / "rdm.dll",
+                 bundled_tools / "rdm.dll")
+    (bundled_tools / "rdm.dll").chmod(0o644)
     shutil.rmtree(output_root / "TeamServer" / "logs", ignore_errors=True)
     (output_root / "TeamServer" / "logs").mkdir(parents=True, exist_ok=True)
 
