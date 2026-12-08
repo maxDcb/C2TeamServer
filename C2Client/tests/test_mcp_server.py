@@ -94,7 +94,8 @@ async def test_mcp_read_only_tools_use_teamserver_and_bound_results():
         tools = await client.list_tools()
         names = {tool.name for tool in tools.tools}
         assert names == {
-            "list_listeners", "list_sessions", "list_artifacts", "list_commands",
+            "list_listeners", "add_listener", "stop_listener", "list_sessions", "list_artifacts", "list_commands",
+            "stop_session", "control_socks", "upload_artifact", "delete_artifact",
             "get_command_help", "list_modules", "list_jobs", "get_job", "read_job_output",
             "host_artifact", "send_session_command", "list_local_generators", "sync_local_generators",
             "generate_local_dropper",
@@ -102,11 +103,13 @@ async def test_mcp_read_only_tools_use_teamserver_and_bound_results():
         assert all(tool.annotations and tool.annotations.read_only_hint
                    for tool in tools.tools if tool.name not in {
                        "host_artifact", "send_session_command", "sync_local_generators",
-                       "generate_local_dropper"})
+                       "generate_local_dropper", "add_listener", "stop_listener", "stop_session",
+                       "control_socks", "upload_artifact", "delete_artifact"})
         assert all(tool.annotations and not tool.annotations.read_only_hint
                    for tool in tools.tools if tool.name in {
                        "host_artifact", "send_session_command", "sync_local_generators",
-                       "generate_local_dropper"})
+                       "generate_local_dropper", "add_listener", "stop_listener", "stop_session",
+                       "control_socks", "upload_artifact", "delete_artifact"})
         assert factory_calls == []  # Discovery works while TeamServer is unavailable.
 
         listeners = (await client.call_tool("list_listeners", {"limit": 1})).structured_content
@@ -147,6 +150,205 @@ async def test_mcp_read_only_tools_use_teamserver_and_bound_results():
         "ListCommands", "GetCommandHelp", "ListModules", "ListJobExecutions",
         "GetJobExecution", "GetJobOutputChunk",
     }
+
+
+@pytest.mark.anyio
+async def test_mcp_add_and_stop_listener_return_teamserver_ack_without_secret():
+    class ListenerClient:
+        available_listener_types = ("http", "https", "tcp", "dns", "github")
+
+        def __init__(self):
+            self.added = []
+            self.stopped = []
+
+        def addListener(self, listener):
+            self.added.append(listener)
+            return pb.OperationAck(status=pb.OK, message="Listener created.",
+                                   listener_hash="listener-new", listener_state=pb.LISTENER_STATE_RUNNING)
+
+        def stopListener(self, selector):
+            self.stopped.append(selector)
+            return pb.OperationAck(status=pb.OK, message="Listener stop pending.",
+                                   listener_hash=selector.listener_hash,
+                                   listener_state=pb.LISTENER_STATE_STOPPING)
+
+    fake = ListenerClient()
+    async with Client(build_server(lambda: fake), raise_exceptions=True) as client:
+        created = (await client.call_tool("add_listener", {
+            "listener_type": " HTTPS ", "ip": " 127.0.0.1 ", "port": 8443,
+        })).structured_content
+        github = (await client.call_tool("add_listener", {
+            "listener_type": "github", "project": "owner/repo", "token": "secret-token",
+        })).structured_content
+        dns = (await client.call_tool("add_listener", {
+            "listener_type": "dns", "domain": "example.com", "port": 53,
+        })).structured_content
+        stopped = (await client.call_tool("stop_listener", {
+            "listener_hash": " listener-new ",
+        })).structured_content
+
+    assert created == github == dns == {
+        "ok": True, "message": "Listener created.", "listener_hash": "listener-new",
+        "state": "LISTENER_STATE_RUNNING",
+    }
+    assert stopped == {
+        "ok": True, "message": "Listener stop pending.", "listener_hash": "listener-new",
+        "state": "LISTENER_STATE_STOPPING",
+    }
+    assert [(item.type, item.ip, item.domain, item.project, item.port) for item in fake.added] == [
+        ("https", "127.0.0.1", "", "", 8443),
+        ("github", "", "", "owner/repo", 0),
+        ("dns", "", "example.com", "", 53),
+    ]
+    assert fake.added[1].token == "secret-token"
+    assert [item.listener_hash for item in fake.stopped] == ["listener-new"]
+    assert "secret-token" not in str(github)
+
+
+@pytest.mark.anyio
+async def test_mcp_listener_mutation_preserves_server_rejections_and_capabilities():
+    class ListenerClient:
+        available_listener_types = ("https",)
+
+        def __init__(self):
+            self.calls = []
+
+        def addListener(self, listener):
+            self.calls.append(("add", listener))
+            return pb.OperationAck(status=pb.KO, message="Port already in use.")
+
+        def stopListener(self, selector):
+            self.calls.append(("stop", selector))
+            return pb.OperationAck(status=pb.KO, message="Listener not found.")
+
+    fake = ListenerClient()
+    async with Client(build_server(lambda: fake), raise_exceptions=True) as client:
+        unavailable = await client.call_tool("add_listener", {
+            "listener_type": "tcp", "ip": "127.0.0.1", "port": 4444,
+        })
+        assert unavailable.is_error
+        rejected_add = (await client.call_tool("add_listener", {
+            "listener_type": "https", "ip": "127.0.0.1", "port": 8443,
+        })).structured_content
+        rejected_stop = (await client.call_tool("stop_listener", {
+            "listener_hash": "missing",
+        })).structured_content
+
+    assert rejected_add == {
+        "ok": False, "message": "Port already in use.", "listener_hash": "",
+        "state": "LISTENER_STATE_UNSPECIFIED",
+    }
+    assert rejected_stop == {
+        "ok": False, "message": "Listener not found.", "listener_hash": "",
+        "state": "LISTENER_STATE_UNSPECIFIED",
+    }
+    assert [action for action, _ in fake.calls] == ["add", "stop"]
+
+
+@pytest.mark.anyio
+async def test_mcp_stop_session_returns_resolved_route_and_server_rejection():
+    class SessionClient:
+        def __init__(self):
+            self.selectors = []
+
+        def stopSession(self, selector):
+            self.selectors.append(selector)
+            if selector.beacon_hash == "missing":
+                return pb.OperationAck(status=pb.KO, message="Session not found.")
+            return pb.OperationAck(status=pb.OK, message="Session stop queued.",
+                                   session_beacon_hash=selector.beacon_hash,
+                                   session_listener_hash="resolved-route",
+                                   session_state=pb.SESSION_STATE_STOPPING)
+
+    fake = SessionClient()
+    async with Client(build_server(lambda: fake), raise_exceptions=True) as client:
+        accepted = (await client.call_tool("stop_session", {
+            "beacon_hash": " beacon-1 ", "listener_hash": " old-route ",
+        })).structured_content
+        rejected = (await client.call_tool("stop_session", {
+            "beacon_hash": "missing", "listener_hash": "route",
+        })).structured_content
+
+    assert accepted == {
+        "ok": True, "message": "Session stop queued.", "beacon_hash": "beacon-1",
+        "listener_hash": "resolved-route", "state": "SESSION_STATE_STOPPING",
+    }
+    assert rejected == {
+        "ok": False, "message": "Session not found.", "beacon_hash": "",
+        "listener_hash": "", "state": "SESSION_STATE_UNSPECIFIED",
+    }
+    assert [(item.beacon_hash, item.listener_hash) for item in fake.selectors] == [
+        ("beacon-1", "old-route"), ("missing", "route"),
+    ]
+
+
+@pytest.mark.anyio
+async def test_mcp_control_socks_submits_all_actions_with_reusable_job_ids():
+    class SocksClient:
+        def __init__(self):
+            self.requests = []
+
+        def controlSocks(self, request):
+            self.requests.append(request)
+            return pb.JobExecutionRecord(job_id=request.job_id, state="queued")
+
+    fake = SocksClient()
+    async with Client(build_server(lambda: fake), raise_exceptions=True) as client:
+        for action, beacon in (("start", ""), ("bind", "beacon-1"),
+                               ("unbind", ""), ("stop", "")):
+            result = (await client.call_tool("control_socks", {
+                "action": action, "beacon_hash": beacon, "job_id": f"socks-{action}",
+            })).structured_content
+            assert result == {"job_id": f"socks-{action}", "state": "queued"}
+
+    assert [(request.action, request.beacon_hash, request.origin, request.job_id)
+            for request in fake.requests] == [
+        (action, beacon, "mcp", f"socks-{action}") for action, beacon in (
+            ("start", ""), ("bind", "beacon-1"), ("unbind", ""), ("stop", ""))
+    ]
+
+
+@pytest.mark.anyio
+async def test_mcp_upload_and_delete_artifact_return_ack_and_exact_id(tmp_path):
+    source = tmp_path / "sample.bin"
+    source.write_bytes(b"sample-data")
+
+    class ArtifactClient:
+        def __init__(self):
+            self.uploads = []
+            self.deletes = []
+
+        def uploadArtifact(self, name, data, platform, arch):
+            self.uploads.append((name, data, platform, arch))
+            return pb.OperationAck(status=pb.OK, message="Uploaded.", artifact_id="artifact-new")
+
+        def deleteArtifact(self, artifact_id):
+            self.deletes.append(artifact_id)
+            if artifact_id == "protected":
+                return pb.OperationAck(status=pb.KO, message="Artifact is protected.")
+            return pb.OperationAck(status=pb.OK, message="Deleted.")
+
+    fake = ArtifactClient()
+    async with Client(build_server(lambda: fake), raise_exceptions=True) as client:
+        uploaded = (await client.call_tool("upload_artifact", {
+            "source_file": str(source), "name": "renamed.bin", "platform": "windows", "arch": "x64",
+        })).structured_content
+        deleted = (await client.call_tool("delete_artifact", {
+            "artifact_id": " artifact-new ",
+        })).structured_content
+        rejected = (await client.call_tool("delete_artifact", {
+            "artifact_id": "protected",
+        })).structured_content
+
+    assert uploaded == {
+        "ok": True, "message": "Uploaded.", "artifact_id": "artifact-new",
+        "name": "renamed.bin", "size": 11,
+        "sha256": "c45df724cba87ac84892bf3eeb910393d69d163e9ad96cac2e2074487eaa907b",
+    }
+    assert deleted == {"ok": True, "message": "Deleted.", "artifact_id": "artifact-new"}
+    assert rejected == {"ok": False, "message": "Artifact is protected.", "artifact_id": "protected"}
+    assert fake.uploads == [("renamed.bin", b"sample-data", "windows", "x64")]
+    assert fake.deletes == ["artifact-new", "protected"]
 
 
 @pytest.mark.anyio
@@ -317,7 +519,21 @@ async def test_invalid_mcp_arguments_are_rejected_before_connection():
     async with Client(build_server(factory), raise_exceptions=True) as client:
         for name, arguments in (
             ("list_listeners", {"limit": 101}),
+            ("add_listener", {"listener_type": "https", "ip": "999.1.1.1", "port": 8443}),
+            ("add_listener", {"listener_type": "https", "ip": "127.0.0.1", "port": 0}),
+            ("add_listener", {"listener_type": "dns", "domain": "https://bad", "port": 53}),
+            ("add_listener", {"listener_type": "github", "project": "owner/repo", "token": ""}),
+            ("add_listener", {"listener_type": "https", "ip": "127.0.0.1", "port": 8443,
+                              "token": "unexpected"}),
+            ("stop_listener", {"listener_hash": "  "}),
             ("list_sessions", {"offset": -1}),
+            ("stop_session", {"beacon_hash": "beacon", "listener_hash": "  "}),
+            ("control_socks", {"action": "invalid"}),
+            ("control_socks", {"action": "bind"}),
+            ("control_socks", {"action": "stop", "beacon_hash": "beacon"}),
+            ("control_socks", {"action": "start", "job_id": "  "}),
+            ("upload_artifact", {"source_file": "relative/file.bin"}),
+            ("delete_artifact", {"artifact_id": "  "}),
             ("get_command_help", {"command": "help", "beacon_hash": "only-one"}),
             ("list_modules", {"beacon_hash": "b", "listener_hash": ""}),
             ("list_local_generators", {"kind": "unknown"}),

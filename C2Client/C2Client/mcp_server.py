@@ -7,7 +7,10 @@ from __future__ import annotations
 
 import base64
 from contextlib import redirect_stdout
+from hashlib import sha256
+from ipaddress import ip_address
 from pathlib import Path
+import re
 import sys
 from tempfile import TemporaryDirectory
 from threading import Lock
@@ -69,6 +72,67 @@ def _job_record(job: Any) -> dict[str, Any]:
         "operator_username": str(job.operator_username),
         "origin": str(job.origin),
     }
+
+
+def _listener_ack(ack: Any) -> dict[str, Any]:
+    return {
+        "ok": ack.status == TeamServerApi_pb2.OK,
+        "message": str(ack.message),
+        "listener_hash": str(ack.listener_hash),
+        "state": _enum_name(TeamServerApi_pb2.ListenerState, ack.listener_state),
+    }
+
+
+def _session_ack(ack: Any) -> dict[str, Any]:
+    return {
+        "ok": ack.status == TeamServerApi_pb2.OK,
+        "message": str(ack.message),
+        "beacon_hash": str(ack.session_beacon_hash),
+        "listener_hash": str(ack.session_listener_hash),
+        "state": _enum_name(TeamServerApi_pb2.SessionState, ack.session_state),
+    }
+
+
+def _validate_listener(listener_type: str, ip: str, port: int, domain: str,
+                       project: str, token: str) -> tuple[str, TeamServerApi_pb2.Listener]:
+    if any(not isinstance(value, str) for value in (listener_type, ip, domain, project, token)):
+        raise ToolError("Listener type and text fields must be strings.")
+    kind = listener_type.strip().lower()
+    ip, domain, project, token = (value.strip() for value in (ip, domain, project, token))
+    if kind not in {"http", "https", "tcp", "dns", "github"}:
+        raise ToolError("Unsupported listener type.")
+    if kind in {"http", "https", "tcp", "dns"}:
+        if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+            raise ToolError("Port must be between 1 and 65535.")
+    elif port != 0:
+        raise ToolError("GitHub listeners do not use a port.")
+
+    if kind in {"http", "https", "tcp"}:
+        if domain or project or token:
+            raise ToolError("IP listeners accept only ip and port.")
+        try:
+            ip_address(ip)
+        except ValueError as error:
+            raise ToolError("IP must be a valid IPv4 or IPv6 address.") from error
+        return kind, TeamServerApi_pb2.Listener(type=kind, ip=ip, port=port)
+    if kind == "dns":
+        if ip or project or token:
+            raise ToolError("DNS listeners accept only domain and port.")
+        name = domain.rstrip(".")
+        if (not name or len(name) > 253 or not all(re.fullmatch(
+                r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", label)
+                for label in name.split("."))):
+            raise ToolError("Domain must be a valid DNS name.")
+        return kind, TeamServerApi_pb2.Listener(type=kind, domain=domain, port=port)
+    if ip or domain:
+        raise ToolError("GitHub listeners accept only project and token.")
+    parts = project.split("/")
+    if (len(parts) not in {1, 2} or not all(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", part)
+                                            for part in parts)):
+        raise ToolError("GitHub project must use a simple name or owner/repo.")
+    if not token:
+        raise ToolError("GitHub token is required.")
+    return kind, TeamServerApi_pb2.Listener(type=kind, project=project, token=token)
 
 
 def build_server(client_factory: Callable[[], Any], *,
@@ -204,6 +268,21 @@ def build_server(client_factory: Callable[[], Any], *,
             return {"job_id": outcome.job_id, "state": outcome.state}
         return read(submit)
 
+    @server.tool(annotations=COMMAND)
+    def control_socks(action: str, beacon_hash: str = "", job_id: str = "") -> dict[str, str]:
+        """Start, stop, bind or unbind the TeamServer SOCKS bridge."""
+        if (not isinstance(action, str) or action not in {"start", "stop", "bind", "unbind"}
+                or not isinstance(beacon_hash, str) or (action == "bind") != bool(beacon_hash.strip())
+                or not isinstance(job_id, str) or (job_id and not job_id.strip())):
+            raise ToolError("action must be start, stop, bind or unbind; bind requires a beacon_hash.")
+
+        def submit(grpc_client: Any) -> dict[str, str]:
+            outcome = TeamServerOperations(grpc_client).control_socks(
+                action, beacon_hash.strip(), job_id=job_id or None, origin="mcp",
+            )
+            return {"job_id": outcome.job_id, "state": outcome.state}
+        return read(submit)
+
     @server.tool(annotations=READ_ONLY)
     def list_listeners(offset: int = 0, limit: int = 50) -> dict[str, Any]:
         """List listener metadata and states without exposing listener tokens."""
@@ -221,6 +300,28 @@ def build_server(client_factory: Callable[[], Any], *,
             } for item in listeners]
             return _page(records, offset, limit, "listeners")
         return read(fetch)
+
+    @server.tool(annotations=PUBLISH)
+    def add_listener(listener_type: str, ip: str = "", port: int = 0, domain: str = "",
+                     project: str = "", token: str = "") -> dict[str, Any]:
+        """Create an HTTP, HTTPS, TCP, DNS or available GitHub listener."""
+        kind, listener = _validate_listener(listener_type, ip, port, domain, project, token)
+
+        def submit(grpc_client: Any) -> dict[str, Any]:
+            available = getattr(grpc_client, "available_listener_types", None)
+            if available is not None and kind not in available:
+                raise ToolError("Listener type is unavailable on this TeamServer.")
+            return _listener_ack(TeamServerOperations(grpc_client).add_listener(listener))
+        return read(submit)
+
+    @server.tool(annotations=COMMAND)
+    def stop_listener(listener_hash: str) -> dict[str, Any]:
+        """Request a listener stop; inspect the returned state or call list_listeners."""
+        if not isinstance(listener_hash, str) or not listener_hash.strip():
+            raise ToolError("listener_hash is required.")
+        selector = TeamServerApi_pb2.ListenerSelector(listener_hash=listener_hash.strip())
+        return read(lambda grpc_client: _listener_ack(
+            TeamServerOperations(grpc_client).stop_listener(selector)))
 
     @server.tool(annotations=READ_ONLY)
     def list_sessions(include_history: bool = False, offset: int = 0, limit: int = 50) -> dict[str, Any]:
@@ -246,6 +347,18 @@ def build_server(client_factory: Callable[[], Any], *,
             return _page(records, offset, limit, "sessions")
         return read(fetch)
 
+    @server.tool(annotations=COMMAND)
+    def stop_session(beacon_hash: str, listener_hash: str) -> dict[str, Any]:
+        """Request a stop for one beacon and listener route; return the resolved route."""
+        if any(not isinstance(value, str) or not value.strip() for value in (
+                beacon_hash, listener_hash)):
+            raise ToolError("beacon_hash and listener_hash are required.")
+        selector = TeamServerApi_pb2.SessionSelector(
+            beacon_hash=beacon_hash.strip(), listener_hash=listener_hash.strip(),
+        )
+        return read(lambda grpc_client: _session_ack(
+            TeamServerOperations(grpc_client).stop_session(selector)))
+
     @server.tool(annotations=READ_ONLY)
     def list_artifacts(name_contains: str = "", category: str = "", offset: int = 0,
                        limit: int = 50) -> dict[str, Any]:
@@ -268,6 +381,51 @@ def build_server(client_factory: Callable[[], Any], *,
             } for item in artifacts]
             return _page(records, offset, limit, "artifacts")
         return read(fetch)
+
+    @server.tool(annotations=PUBLISH)
+    def upload_artifact(source_file: str, name: str = "", platform: str = "any",
+                        arch: str = "any") -> dict[str, Any]:
+        """Upload a local file from the MCP host to the TeamServer artifact catalog."""
+        if not isinstance(source_file, str) or not source_file.strip():
+            raise ToolError("source_file must be an absolute path to an existing file.")
+        if any(not isinstance(value, str) for value in (name, platform, arch)):
+            raise ToolError("name, platform and arch must be strings.")
+        source = Path(source_file).expanduser()
+        if not source.is_absolute() or not source.is_file():
+            raise ToolError("source_file must be an absolute path to an existing file.")
+        artifact_name = name.strip() or source.name
+        if not platform.strip() or not arch.strip():
+            raise ToolError("platform and arch must be nonempty.")
+        try:
+            data = source.read_bytes()
+        except OSError as error:
+            raise ToolError(f"Could not read source_file: {error}") from error
+
+        def submit(grpc_client: Any) -> dict[str, Any]:
+            ack = TeamServerOperations(grpc_client).upload_artifact(
+                artifact_name, data, platform.strip(), arch.strip(),
+            )
+            return {
+                "ok": ack.status == TeamServerApi_pb2.OK,
+                "message": str(ack.message),
+                "artifact_id": str(ack.artifact_id),
+                "name": artifact_name,
+                "size": len(data),
+                "sha256": sha256(data).hexdigest(),
+            }
+        return read(submit)
+
+    @server.tool(annotations=COMMAND)
+    def delete_artifact(artifact_id: str) -> dict[str, Any]:
+        """Delete an artifact by exact catalog ID."""
+        if not isinstance(artifact_id, str) or not artifact_id.strip():
+            raise ToolError("artifact_id is required.")
+
+        def submit(grpc_client: Any) -> dict[str, Any]:
+            ack = TeamServerOperations(grpc_client).delete_artifact(artifact_id.strip())
+            return {"ok": ack.status == TeamServerApi_pb2.OK,
+                    "message": str(ack.message), "artifact_id": artifact_id.strip()}
+        return read(submit)
 
     @server.tool(annotations=READ_ONLY)
     def list_commands(kind: str = "", target: str = "", platform: str = "",

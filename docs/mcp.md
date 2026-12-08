@@ -7,8 +7,13 @@ Le point d'entrée `c2mcp` expose une interface MCP sur l'API gRPC du TeamServer
 | Outil | Données retournées |
 | --- | --- |
 | `list_listeners` | Identifiants, adresses, états et nombre de sessions des listeners, sans leurs jetons. |
+| `add_listener` | Crée un listener et renvoie le reçu du TeamServer avec son identifiant et son état. |
+| `stop_listener` | Demande l'arrêt d'un listener par son identifiant et renvoie le reçu du TeamServer. |
 | `list_sessions` | Sessions actives ou historique du serveur avec `include_history=true`. |
+| `stop_session` | Demande l'arrêt d'une session par `beacon_hash` et `listener_hash` ; renvoie la route effectivement ciblée et l'état. |
 | `list_artifacts` | Métadonnées du catalogue, sans octets binaires. |
+| `upload_artifact` | Envoie un fichier local du processus MCP au catalogue et renvoie son `artifact_id`, sa taille et son SHA-256. |
+| `delete_artifact` | Supprime un artefact par son identifiant exact et renvoie le reçu du TeamServer. |
 | `list_commands` | Catalogue des commandes et description de leurs arguments. |
 | `get_command_help` | Aide d'une commande, avec une session optionnelle. |
 | `list_modules` | Modules chargés pour une session précise. |
@@ -20,14 +25,21 @@ Le point d'entrée `c2mcp` expose une interface MCP sur l'API gRPC du TeamServer
 | `read_job_output` | Au plus 4 Kio de sortie par appel, avec un décalage et les octets exacts en base64. |
 | `host_artifact` | Héberge un artefact existant sur un listener explicite ; renvoie `job_id` et `state`. |
 | `send_session_command` | Soumet une commande à une session désignée par `beacon_hash` et `listener_hash` ; renvoie `job_id` et `state`. |
+| `control_socks` | Démarre, arrête, lie ou délie le proxy SOCKS ; renvoie `job_id` et `state`. |
 
 Les listes d'inventaire acceptent `offset` et `limit` (1 à 100), et renvoient `next_offset` lorsqu'une autre page existe. `list_jobs` reprend `next_created_at` et `next_job_id` du TeamServer. `read_job_output` renvoie `next_offset`, `total_size` et `complete` pour lire une sortie par morceaux.
+
+`add_listener` prend `listener_type` (`http`, `https`, `tcp`, `dns` ou `github`) et les champs adaptés : `ip` et `port` pour HTTP/HTTPS/TCP, `domain` et `port` pour DNS, `project` et `token` pour GitHub. Le type doit être disponible sur le TeamServer connecté. Le jeton GitHub n'est pas repris dans le résultat. `stop_listener` prend `listener_hash`. Les deux résultats contiennent `ok`, `message`, `listener_hash` et `state` ; un état `LISTENER_STATE_STOPPING` indique que l'arrêt est en cours. Un refus métier du TeamServer donne `ok=false` et son message. Vérifier ensuite l'état courant avec `list_listeners`.
+
+`stop_session` prend `beacon_hash` et `listener_hash`. Son résultat contient `ok`, `message`, les identifiants de session et de route résolus par le TeamServer, ainsi que `state`. Un état `SESSION_STATE_STOPPING` indique une demande d'arrêt en cours ; consulter `list_sessions` ou son historique pour vérifier la suite.
+
+`upload_artifact` prend `source_file`, chemin absolu vers un fichier sur la machine du processus MCP, et éventuellement `name`, `platform` et `arch` (`any` par défaut pour les deux derniers). Le résultat contient `ok`, `message`, `artifact_id`, `name`, `size` et `sha256` ; aucune donnée binaire n'est renvoyée. `delete_artifact` prend `artifact_id` et renvoie `ok`, `message` et cet identifiant. `list_artifacts` permet de consulter le catalogue après ces opérations. Un refus du TeamServer est retourné avec `ok=false`.
 
 `list_local_generators` et `sync_local_generators` prennent `kind="dropper"` ou `kind="shellcode"`, ainsi que `offset` et `limit`. Ils renvoient `modules`, `total`, `next_offset`, `cloned` et des `errors` avec `kind`, `source` et `message`. Ces outils utilisent le service local sans Qt et ne nécessitent pas de connexion au TeamServer. La découverte charge les modules Python au moment de l'appel ; `sync_local_generators` peut aussi effectuer des clones réseau. Les chemins suivent `C2_DROPPER_MODULES_DIR`, `C2_DROPPER_MODULES_CONF`, `C2_SHELLCODE_MODULES_DIR` et `C2_SHELLCODE_MODULES_CONF`, ou les chemins du client par défaut.
 
 `generate_local_dropper` prend `module`, `download_listener_hash`, `beacon_listener_hash`, et éventuellement `target_arch` (`x86`, `x64` ou `arm64`), `shellcode_generator` (`donut` par défaut, ou un module shellcode installé) et `additional_args` (liste de chaînes). Il consulte les modules installés sans déclencher de clone, puis utilise un répertoire temporaire pour le beacon et le shellcode intermédiaires. Le résultat structuré contient `ok`, `execution_command`, `hosted_files`, `target_os` et une erreur typée en cas d'échec. `hosted_files` permet de voir les fichiers déjà envoyés si un envoi ultérieur échoue. Certains modules tiers écrivent aussi dans leur propre répertoire de module.
 
-`host_artifact` accepte `artifact_reference` (ID ou nom exact), `listener_hash`, et un `hosted_filename` optionnel. `send_session_command` accepte `beacon_hash`, `listener_hash` et `command`. Pour les deux outils, le harness peut fournir `job_id` : il doit réutiliser le même identifiant et les mêmes arguments si la réponse initiale est perdue ou incertaine. Sans identifiant fourni, le client en génère un. L'état retourné est celui du reçu du serveur, notamment `queued`, `succeeded`, `failed` ou `outcome_unknown`. Utiliser `get_job` pour suivre le job et `read_job_output` pour lire sa sortie ; une commande `queued` n'est pas encore un résultat d'exécution.
+`host_artifact` accepte `artifact_reference` (ID ou nom exact), `listener_hash`, et un `hosted_filename` optionnel. `send_session_command` accepte `beacon_hash`, `listener_hash` et `command`. `control_socks` accepte `action` (`start`, `stop`, `bind` ou `unbind`) et exige `beacon_hash` uniquement pour `bind`. Pour ces trois outils, le harness peut fournir `job_id` : il doit réutiliser le même identifiant et les mêmes arguments si la réponse initiale est perdue ou incertaine. Sans identifiant fourni, le client en génère un. L'état retourné est celui du reçu du serveur, notamment `queued`, `succeeded`, `failed` ou `outcome_unknown`. Utiliser `get_job` pour suivre le job et `read_job_output` pour lire sa sortie ; une commande `queued` n'est pas encore un résultat d'exécution.
 
 ## Lancement depuis le dépôt
 
