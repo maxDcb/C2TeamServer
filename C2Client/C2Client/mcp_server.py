@@ -6,6 +6,7 @@ The host starts this module over stdio. No Qt objects or LLM provider are loaded
 from __future__ import annotations
 
 import base64
+import math
 from contextlib import redirect_stdout
 from hashlib import sha256
 from ipaddress import ip_address
@@ -91,6 +92,54 @@ def _session_ack(ack: Any) -> dict[str, Any]:
         "listener_hash": str(ack.session_listener_hash),
         "state": _enum_name(TeamServerApi_pb2.SessionState, ack.session_state),
     }
+
+
+def _session_record(item: Any, stale_after_seconds: int) -> dict[str, Any]:
+    state = _enum_name(TeamServerApi_pb2.SessionState, item.state)
+    try:
+        proof_age = float(item.last_proof_of_life)
+        if not math.isfinite(proof_age) or proof_age < 0:
+            proof_age = None
+    except (TypeError, ValueError):
+        proof_age = None
+    if item.archived:
+        liveness = "archived"
+    elif state == "SESSION_STATE_STOPPED" or item.killed:
+        liveness = "stopped"
+    elif state == "SESSION_STATE_STOPPING":
+        liveness = "stopping"
+    elif state == "SESSION_STATE_STOP_FAILED":
+        liveness = "stop_failed"
+    elif state != "SESSION_STATE_RUNNING":
+        liveness = "unknown"
+    elif proof_age is None:
+        liveness = "unknown"
+    elif proof_age > stale_after_seconds:
+        liveness = "suspected_lost"
+    else:
+        liveness = "responsive"
+    return {
+        "beacon_hash": str(item.beacon_hash),
+        "listener_hash": str(item.listener_hash),
+        "hostname": str(item.hostname),
+        "username": str(item.username),
+        "arch": str(item.arch),
+        "privilege": str(item.privilege),
+        "os": str(item.os),
+        "internal_ips": str(item.internal_ips),
+        "process_id": str(item.process_id),
+        "state": state,
+        "archived": bool(item.archived),
+        "last_seen_at_ms": int(item.last_seen_at_ms),
+        "proof_age_seconds": proof_age,
+        "liveness": liveness,
+    }
+
+
+def _artifact_filter(query: Any) -> dict[str, str]:
+    return {key: str(getattr(query, key)) for key in (
+        "category", "scope", "platform", "arch", "name_contains", "target", "runtime", "format",
+    ) if getattr(query, key)}
 
 
 def _validate_listener(listener_type: str, ip: str, port: int, domain: str,
@@ -324,26 +373,17 @@ def build_server(client_factory: Callable[[], Any], *,
             TeamServerOperations(grpc_client).stop_listener(selector)))
 
     @server.tool(annotations=READ_ONLY)
-    def list_sessions(include_history: bool = False, offset: int = 0, limit: int = 50) -> dict[str, Any]:
-        """List active sessions, or include archived sessions from TeamServer history."""
+    def list_sessions(include_history: bool = False, offset: int = 0, limit: int = 50,
+                      stale_after_seconds: int = 30) -> dict[str, Any]:
+        """List sessions with proof age. suspected_lost means no proof within the chosen threshold, not confirmed death."""
         _validate_page(offset, limit)
+        if isinstance(stale_after_seconds, bool) or not isinstance(stale_after_seconds, int) \
+                or not 1 <= stale_after_seconds <= 86400:
+            raise ToolError("stale_after_seconds must be an integer between 1 and 86400.")
         def fetch(grpc_client: Any) -> dict[str, Any]:
             operations = TeamServerOperations(grpc_client)
             sessions = operations.list_session_history() if include_history else operations.list_sessions()
-            records = [{
-                "beacon_hash": str(item.beacon_hash),
-                "listener_hash": str(item.listener_hash),
-                "hostname": str(item.hostname),
-                "username": str(item.username),
-                "arch": str(item.arch),
-                "privilege": str(item.privilege),
-                "os": str(item.os),
-                "internal_ips": str(item.internal_ips),
-                "process_id": str(item.process_id),
-                "state": _enum_name(TeamServerApi_pb2.SessionState, item.state),
-                "archived": bool(item.archived),
-                "last_seen_at_ms": int(item.last_seen_at_ms),
-            } for item in sessions]
+            records = [_session_record(item, stale_after_seconds) for item in sessions]
             return _page(records, offset, limit, "sessions")
         return read(fetch)
 
@@ -361,11 +401,16 @@ def build_server(client_factory: Callable[[], Any], *,
 
     @server.tool(annotations=READ_ONLY)
     def list_artifacts(name_contains: str = "", category: str = "", offset: int = 0,
-                       limit: int = 50) -> dict[str, Any]:
-        """List artifact metadata without downloading binary content."""
+                       limit: int = 50, platform: str = "", arch: str = "",
+                       scope: str = "", target: str = "", runtime: str = "",
+                       format: str = "") -> dict[str, Any]:
+        """Find artifacts by name, category, platform, architecture and target; no binary content is returned."""
         _validate_page(offset, limit)
         def fetch(grpc_client: Any) -> dict[str, Any]:
-            query = TeamServerApi_pb2.ArtifactQuery(name_contains=name_contains, category=category)
+            query = TeamServerApi_pb2.ArtifactQuery(
+                name_contains=name_contains, category=category, platform=platform,
+                arch=arch, scope=scope, target=target, runtime=runtime, format=format,
+            )
             artifacts = TeamServerOperations(grpc_client).list_artifacts(query)
             records = [{
                 "artifact_id": str(item.artifact_id),
@@ -376,6 +421,11 @@ def build_server(client_factory: Callable[[], Any], *,
                 "platform": str(item.platform),
                 "arch": str(item.arch),
                 "format": str(item.format),
+                "source": str(item.source),
+                "description": str(item.description),
+                "tags": list(item.tags),
+                "target": str(item.target),
+                "runtime": str(item.runtime),
                 "size": int(item.size),
                 "sha256": str(item.sha256),
             } for item in artifacts]
@@ -443,6 +493,9 @@ def build_server(client_factory: Callable[[], Any], *,
                 "kind": str(item.kind),
                 "target": str(item.target),
                 "description": str(item.description),
+                "command_template": str(item.command_template),
+                "examples": list(item.examples),
+                "source": str(item.source),
                 "requires_session": bool(item.requires_session),
                 "platforms": list(item.platforms),
                 "archs": list(item.archs),
@@ -452,6 +505,11 @@ def build_server(client_factory: Callable[[], Any], *,
                     "required": bool(arg.required),
                     "description": str(arg.description),
                     "values": list(arg.values),
+                    "variadic": bool(arg.variadic),
+                    "artifact_filter": _artifact_filter(arg.artifact_filter)
+                    if arg.HasField("artifact_filter") else None,
+                    "artifact_filters": [_artifact_filter(query) for query in arg.artifact_filters],
+                    "completion_parents": list(arg.completion_parents),
                 } for arg in item.args],
             } for item in commands]
             return _page(records, offset, limit, "commands")
@@ -460,21 +518,29 @@ def build_server(client_factory: Callable[[], Any], *,
     @server.tool(annotations=READ_ONLY)
     def get_command_help(command: str, beacon_hash: str = "",
                          listener_hash: str = "") -> dict[str, Any]:
-        """Read help for a command, optionally in the context of one session."""
-        if not command.strip() or bool(beacon_hash) != bool(listener_hash):
-            raise ToolError("A command and either both session hashes or neither are required.")
+        """Get usage and examples by command name, e.g. loadModule. Use 'help' for the full catalog."""
+        if not isinstance(command, str) or not command.strip() \
+                or any(not isinstance(value, str) for value in (beacon_hash, listener_hash)) \
+                or bool(beacon_hash.strip()) != bool(listener_hash.strip()):
+            raise ToolError("A command name and either both session hashes or neither are required.")
+        name = command.strip()
+        if name.startswith("help "):
+            name = name[5:].strip()
+        if not name or any(character.isspace() for character in name):
+            raise ToolError("command must be one command name, such as loadModule or pwd.")
+        request_command = "help" if name == "help" else f"help {name}"
 
         def fetch(grpc_client: Any) -> dict[str, Any]:
             request = TeamServerApi_pb2.CommandHelpRequest(
-                command=command,
+                command=request_command,
                 session=TeamServerApi_pb2.SessionSelector(
-                    beacon_hash=beacon_hash, listener_hash=listener_hash,
+                    beacon_hash=beacon_hash.strip(), listener_hash=listener_hash.strip(),
                 ),
             )
             response = grpc_client.getCommandHelp(request)
             if response.status != TeamServerApi_pb2.OK:
                 raise ToolError(str(response.message or "Command help is unavailable."))
-            return {"command": str(response.command), "help": str(response.help)}
+            return {"command": name, "help": str(response.help)}
         return read(fetch)
 
     @server.tool(annotations=READ_ONLY)
@@ -524,10 +590,12 @@ def build_server(client_factory: Callable[[], Any], *,
         return read(lambda grpc_client: _job_record(grpc_client.getJobExecutionRecord(job_id)))
 
     @server.tool(annotations=READ_ONLY)
-    def read_job_output(job_id: str, offset: int = 0, max_bytes: int = 4096) -> dict[str, Any]:
-        """Read a bounded chunk of job output; base64 preserves arbitrary bytes."""
-        if not job_id.strip() or offset < 0 or not 1 <= max_bytes <= 4096:
-            raise ToolError("job_id, a nonnegative offset and max_bytes of 1–4096 are required.")
+    def read_job_output(job_id: str, offset: int = 0, max_bytes: int = 4096,
+                        text_encoding: str = "utf-8") -> dict[str, Any]:
+        """Read a job output chunk. Use text_encoding='cp1252' for legacy Windows text; base64 always preserves bytes."""
+        if not job_id.strip() or offset < 0 or not 1 <= max_bytes <= 4096 \
+                or text_encoding not in {"utf-8", "cp1252", "latin-1"}:
+            raise ToolError("job_id, nonnegative offset, max_bytes 1–4096 and text_encoding utf-8, cp1252 or latin-1 are required.")
 
         def fetch(grpc_client: Any) -> dict[str, Any]:
             chunk = grpc_client.getJobOutputChunk(job_id, offset, max_bytes)
@@ -541,9 +609,10 @@ def build_server(client_factory: Callable[[], Any], *,
                 "data_base64": base64.b64encode(data).decode("ascii"),
             }
             try:
-                result["text"] = data.decode("utf-8")
+                result["text"] = data.decode(text_encoding)
+                result["text_encoding"] = text_encoding
             except UnicodeDecodeError:
-                pass
+                result["text_decode_error"] = f"Output is not valid {text_encoding}; retry with text_encoding='cp1252' or use data_base64."
             return result
         return read(fetch)
 

@@ -9,20 +9,20 @@ Le point d'entrée `c2mcp` expose une interface MCP sur l'API gRPC du TeamServer
 | `list_listeners` | Identifiants, adresses, états et nombre de sessions des listeners, sans leurs jetons. |
 | `add_listener` | Crée un listener et renvoie le reçu du TeamServer avec son identifiant et son état. |
 | `stop_listener` | Demande l'arrêt d'un listener par son identifiant et renvoie le reçu du TeamServer. |
-| `list_sessions` | Sessions actives ou historique du serveur avec `include_history=true`. |
+| `list_sessions` | Sessions actives ou historique, âge de la dernière preuve de vie et estimation de disponibilité. |
 | `stop_session` | Demande l'arrêt d'une session par `beacon_hash` et `listener_hash` ; renvoie la route effectivement ciblée et l'état. |
-| `list_artifacts` | Métadonnées du catalogue, sans octets binaires. |
+| `list_artifacts` | Métadonnées du catalogue, filtrables par plateforme, architecture et cible, sans octets binaires. |
 | `upload_artifact` | Envoie un fichier local du processus MCP au catalogue et renvoie son `artifact_id`, sa taille et son SHA-256. |
 | `delete_artifact` | Supprime un artefact par son identifiant exact et renvoie le reçu du TeamServer. |
-| `list_commands` | Catalogue des commandes et description de leurs arguments. |
-| `get_command_help` | Aide d'une commande, avec une session optionnelle. |
+| `list_commands` | Catalogue des commandes avec modèle de saisie, arguments, filtres d'artefacts et exemples. |
+| `get_command_help` | Syntaxe et exemples d'une commande désignée par son nom, avec une session optionnelle. |
 | `list_modules` | Modules chargés pour une session précise. |
 | `list_local_generators` | Modules dropper ou shellcode installés localement, sans cloner de dépôt. |
 | `sync_local_generators` | Clone les dépôts manquants de la configuration locale, puis retourne les modules trouvés et les erreurs. |
 | `generate_local_dropper` | Génère un dropper avec les modules locaux installés, héberge ses fichiers sur le listener choisi et renvoie la commande d'exécution. |
 | `list_jobs` | Page de jobs durables selon le curseur du TeamServer. |
 | `get_job` | État et métadonnées d'un job, sans charger toute sa sortie. |
-| `read_job_output` | Au plus 4 Kio de sortie par appel, avec un décalage et les octets exacts en base64. |
+| `read_job_output` | Au plus 4 Kio de sortie par appel, avec un décalage et les octets exacts en base64 ; décodage texte optionnel. |
 | `host_artifact` | Héberge un artefact existant sur un listener explicite ; renvoie `job_id` et `state`. |
 | `send_session_command` | Soumet une commande à une session désignée par `beacon_hash` et `listener_hash` ; renvoie `job_id` et `state`. |
 | `control_socks` | Démarre, arrête, lie ou délie le proxy SOCKS ; renvoie `job_id` et `state`. |
@@ -33,13 +33,36 @@ Les listes d'inventaire acceptent `offset` et `limit` (1 à 100), et renvoient `
 
 `stop_session` prend `beacon_hash` et `listener_hash`. Son résultat contient `ok`, `message`, les identifiants de session et de route résolus par le TeamServer, ainsi que `state`. Un état `SESSION_STATE_STOPPING` indique une demande d'arrêt en cours ; consulter `list_sessions` ou son historique pour vérifier la suite.
 
+`list_sessions` expose `proof_age_seconds` et `liveness`. L'état `suspected_lost` signifie qu'aucune preuve de vie n'a été vue pendant `stale_after_seconds` (30 secondes par défaut) ; **ce n'est pas une preuve que le processus est mort**. Ajuster ce seuil à la période de sommeil du beacon et à sa gigue. `state` reste l'état de cycle de vie déclaré par le TeamServer. Une session peut encore apparaître `SESSION_STATE_RUNNING` après l'arrêt brutal du processus ; vérifier `liveness` avant d'y envoyer une commande.
+
 `upload_artifact` prend `source_file`, chemin absolu vers un fichier sur la machine du processus MCP, et éventuellement `name`, `platform` et `arch` (`any` par défaut pour les deux derniers). Le résultat contient `ok`, `message`, `artifact_id`, `name`, `size` et `sha256` ; aucune donnée binaire n'est renvoyée. `delete_artifact` prend `artifact_id` et renvoie `ok`, `message` et cet identifiant. `list_artifacts` permet de consulter le catalogue après ces opérations. Un refus du TeamServer est retourné avec `ok=false`.
+
+Pour trouver un module compatible avec une session, filtrer `list_artifacts` avec `category="module"`, `scope="beacon"`, `platform` et `arch` tirés de `list_sessions`. Le catalogue de `list_commands` contient `command_template`, `examples` et, pour les arguments de type artefact, `artifact_filter`. `get_command_help` accepte le **nom seul**, par exemple `loadModule` ou `whoami`; le MCP construit lui-même la requête `help <nom>` attendue par le TeamServer. `get_command_help(command="help")` donne l'aide générale.
 
 `list_local_generators` et `sync_local_generators` prennent `kind="dropper"` ou `kind="shellcode"`, ainsi que `offset` et `limit`. Ils renvoient `modules`, `total`, `next_offset`, `cloned` et des `errors` avec `kind`, `source` et `message`. Ces outils utilisent le service local sans Qt et ne nécessitent pas de connexion au TeamServer. La découverte charge les modules Python au moment de l'appel ; `sync_local_generators` peut aussi effectuer des clones réseau. Les chemins suivent `C2_DROPPER_MODULES_DIR`, `C2_DROPPER_MODULES_CONF`, `C2_SHELLCODE_MODULES_DIR` et `C2_SHELLCODE_MODULES_CONF`, ou les chemins du client par défaut.
 
 `generate_local_dropper` prend `module`, `download_listener_hash`, `beacon_listener_hash`, et éventuellement `target_arch` (`x86`, `x64` ou `arm64`), `shellcode_generator` (`donut` par défaut, ou un module shellcode installé) et `additional_args` (liste de chaînes). Il consulte les modules installés sans déclencher de clone, puis utilise un répertoire temporaire pour le beacon et le shellcode intermédiaires. Le résultat structuré contient `ok`, `execution_command`, `hosted_files`, `target_os` et une erreur typée en cas d'échec. `hosted_files` permet de voir les fichiers déjà envoyés si un envoi ultérieur échoue. Certains modules tiers écrivent aussi dans leur propre répertoire de module.
 
 `host_artifact` accepte `artifact_reference` (ID ou nom exact), `listener_hash`, et un `hosted_filename` optionnel. `send_session_command` accepte `beacon_hash`, `listener_hash` et `command`. `control_socks` accepte `action` (`start`, `stop`, `bind` ou `unbind`) et exige `beacon_hash` uniquement pour `bind`. Pour ces trois outils, le harness peut fournir `job_id` : il doit réutiliser le même identifiant et les mêmes arguments si la réponse initiale est perdue ou incertaine. Sans identifiant fourni, le client en génère un. L'état retourné est celui du reçu du serveur, notamment `queued`, `succeeded`, `failed` ou `outcome_unknown`. Utiliser `get_job` pour suivre le job et `read_job_output` pour lire sa sortie ; une commande `queued` n'est pas encore un résultat d'exécution.
+
+`read_job_output` utilise UTF-8 par défaut. Si `text_decode_error` est présent, les octets restent accessibles dans `data_base64`. Pour un module Windows qui renvoie du texte dans la page de code occidentale, relancer avec `text_encoding="cp1252"` ; `latin-1` est aussi accepté. Le décodage s'applique à chaque morceau : pour du texte UTF-8 coupé entre deux morceaux, assembler les octets base64 avant de décoder.
+
+## Parcours assisté pour un agent externe
+
+Le script [scripts/mcp_operator.py](../scripts/mcp_operator.py) fournit un petit parcours JSON sur le MCP :
+
+```bash
+C2Client/.venv/bin/python scripts/mcp_operator.py guide
+C2Client/.venv/bin/python scripts/mcp_operator.py sessions
+C2Client/.venv/bin/python scripts/mcp_operator.py help whoami
+C2Client/.venv/bin/python scripts/mcp_operator.py run \
+  --beacon-hash HASH --listener-hash HASH --command whoami \
+  --ensure-module --text-encoding cp1252
+```
+
+Il utilise les mêmes variables `C2_*` que `c2mcp`, renvoie un objet JSON sur `stdout` et suit chaque job jusqu'à son résultat ou à un délai. `--ensure-module` consulte `list_modules` et charge le module si nécessaire. Il refuse par défaut une session dont la preuve de vie est inconnue ou en retard ; `--allow-unconfirmed` laisse l'opérateur passer outre après vérification. Pour préserver les octets sans doubler une sortie texte, ajouter `--include-base64`. Le script ne découvre aucun identifiant secret et ne stocke pas le mot de passe.
+
+Lors d'un test Windows, utiliser un beacon et des DLL du même build. Une DLL d'un autre build peut être acceptée par le chargeur puis faire tomber le processus ; un job suivant peut alors rester `queued` même si la session est encore affichée `RUNNING`. Le protocole actuel n'impose pas de version d'ABI commune avant l'appel du constructeur du module.
 
 ## Lancement depuis le dépôt
 

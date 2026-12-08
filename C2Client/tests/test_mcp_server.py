@@ -45,7 +45,8 @@ class FakeTeamServerClient:
     def listCommands(self, query):
         self.calls.append("ListCommands")
         assert query.kind == "common"
-        return [pb.CommandSpec(name="help", description="Show help")]
+        return [pb.CommandSpec(name="help", description="Show help",
+                               command_template="help {command}", examples=["help sleep"])]
 
     def getCommandHelp(self, request):
         self.calls.append("GetCommandHelp")
@@ -127,6 +128,8 @@ async def test_mcp_read_only_tools_use_teamserver_and_bound_results():
             "artifacts"][0]["artifact_id"] == "a-1"
         assert (await client.call_tool("list_commands", {"kind": "common"})).structured_content[
             "commands"][0]["name"] == "help"
+        assert (await client.call_tool("list_commands", {"kind": "common"})).structured_content[
+            "commands"][0]["examples"] == ["help sleep"]
         assert (await client.call_tool("get_command_help", {"command": "help"})).structured_content[
             "help"] == "Help text"
         assert (await client.call_tool("list_modules", {
@@ -150,6 +153,98 @@ async def test_mcp_read_only_tools_use_teamserver_and_bound_results():
         "ListCommands", "GetCommandHelp", "ListModules", "ListJobExecutions",
         "GetJobExecution", "GetJobOutputChunk",
     }
+
+
+@pytest.mark.anyio
+async def test_mcp_help_accepts_command_name_and_uses_teamserver_help_syntax():
+    class HelpClient:
+        def __init__(self):
+            self.requests = []
+
+        def getCommandHelp(self, request):
+            self.requests.append(request)
+            return pb.CommandHelpResponse(status=pb.OK, command=request.command,
+                                          help="Usage: loadModule <module>")
+
+    fake = HelpClient()
+    async with Client(build_server(lambda: fake), raise_exceptions=True) as client:
+        result = (await client.call_tool("get_command_help", {
+            "command": "loadModule", "beacon_hash": "beacon", "listener_hash": "listener",
+        })).structured_content
+        assert result == {"command": "loadModule", "help": "Usage: loadModule <module>"}
+        legacy = (await client.call_tool("get_command_help", {
+            "command": "help loadModule",
+        })).structured_content
+        assert legacy["command"] == "loadModule"
+    assert [request.command for request in fake.requests] == ["help loadModule", "help loadModule"]
+    assert (fake.requests[0].session.beacon_hash, fake.requests[0].session.listener_hash) == (
+        "beacon", "listener")
+
+
+@pytest.mark.anyio
+async def test_mcp_artifact_filters_and_metadata_support_module_selection():
+    class ArtifactClient:
+        def listArtifacts(self, query):
+            assert (query.category, query.scope, query.platform, query.arch,
+                    query.target, query.runtime, query.format) == (
+                "module", "beacon", "windows", "x64", "beacon", "native", "dll")
+            return [pb.ArtifactSummary(
+                artifact_id="module-1", name="Whoami.dll", category="module",
+                scope="beacon", platform="windows", arch="x64", target="beacon",
+                runtime="native", format="dll", source="release", tags=["signed"],
+                description="Windows identity module",
+            )]
+
+    async with Client(build_server(ArtifactClient), raise_exceptions=True) as client:
+        result = (await client.call_tool("list_artifacts", {
+            "category": "module", "scope": "beacon", "platform": "windows", "arch": "x64",
+            "target": "beacon", "runtime": "native", "format": "dll",
+        })).structured_content
+        assert result["artifacts"][0]["target"] == "beacon"
+        assert result["artifacts"][0]["runtime"] == "native"
+        assert result["artifacts"][0]["tags"] == ["signed"]
+
+
+@pytest.mark.anyio
+async def test_mcp_session_liveness_is_a_suspicion_and_windows_output_can_be_decoded():
+    class SessionClient:
+        def listSessions(self):
+            return [
+                pb.Session(beacon_hash="fresh", state=pb.SESSION_STATE_RUNNING,
+                           last_proof_of_life="2.5"),
+                pb.Session(beacon_hash="stale", state=pb.SESSION_STATE_RUNNING,
+                           last_proof_of_life="35.0"),
+                pb.Session(beacon_hash="unknown", state=pb.SESSION_STATE_RUNNING),
+                pb.Session(beacon_hash="stopped", state=pb.SESSION_STATE_STOPPED,
+                           last_proof_of_life="-1", killed=True),
+                pb.Session(beacon_hash="stopping", state=pb.SESSION_STATE_STOPPING,
+                           last_proof_of_life="2.0"),
+            ]
+
+        def getJobOutputChunk(self, job_id, offset, max_bytes):
+            return pb.GetJobOutputChunkResponse(data="utilisateurs authentifiés".encode("cp1252"),
+                                                total_size=24, next_offset=24, complete=True)
+
+    async with Client(build_server(SessionClient), raise_exceptions=True) as client:
+        sessions = (await client.call_tool("list_sessions", {})).structured_content["sessions"]
+        assert [(item["beacon_hash"], item["liveness"]) for item in sessions] == [
+            ("fresh", "responsive"), ("stale", "suspected_lost"),
+            ("unknown", "unknown"), ("stopped", "stopped"),
+            ("stopping", "stopping"),
+        ]
+        assert sessions[1]["proof_age_seconds"] == 35.0
+        threshold = (await client.call_tool("list_sessions", {
+            "stale_after_seconds": 60,
+        })).structured_content["sessions"]
+        assert threshold[1]["liveness"] == "responsive"
+        undecoded = (await client.call_tool("read_job_output", {"job_id": "job"})).structured_content
+        assert "text" not in undecoded
+        assert "text_decode_error" in undecoded
+        decoded = (await client.call_tool("read_job_output", {
+            "job_id": "job", "text_encoding": "cp1252",
+        })).structured_content
+        assert decoded["text"] == "utilisateurs authentifiés"
+        assert decoded["text_encoding"] == "cp1252"
 
 
 @pytest.mark.anyio
@@ -527,6 +622,7 @@ async def test_invalid_mcp_arguments_are_rejected_before_connection():
                               "token": "unexpected"}),
             ("stop_listener", {"listener_hash": "  "}),
             ("list_sessions", {"offset": -1}),
+            ("list_sessions", {"stale_after_seconds": 0}),
             ("stop_session", {"beacon_hash": "beacon", "listener_hash": "  "}),
             ("control_socks", {"action": "invalid"}),
             ("control_socks", {"action": "bind"}),
@@ -535,6 +631,7 @@ async def test_invalid_mcp_arguments_are_rejected_before_connection():
             ("upload_artifact", {"source_file": "relative/file.bin"}),
             ("delete_artifact", {"artifact_id": "  "}),
             ("get_command_help", {"command": "help", "beacon_hash": "only-one"}),
+            ("get_command_help", {"command": "loadModule Whoami.dll"}),
             ("list_modules", {"beacon_hash": "b", "listener_hash": ""}),
             ("list_local_generators", {"kind": "unknown"}),
             ("sync_local_generators", {"kind": "dropper", "limit": 101}),
@@ -543,6 +640,7 @@ async def test_invalid_mcp_arguments_are_rejected_before_connection():
                                         "beacon_listener_hash": "b", "target_arch": "wrong"}),
             ("list_jobs", {"page_size": 101}),
             ("read_job_output", {"job_id": "job-1", "max_bytes": 4097}),
+            ("read_job_output", {"job_id": "job-1", "text_encoding": "unknown"}),
             ("host_artifact", {"artifact_reference": "", "listener_hash": "listener"}),
             ("send_session_command", {"beacon_hash": "beacon", "listener_hash": "listener",
                                       "command": "  "}),
