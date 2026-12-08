@@ -95,7 +95,9 @@ async def test_mcp_read_only_tools_use_teamserver_and_bound_results():
         tools = await client.list_tools()
         names = {tool.name for tool in tools.tools}
         assert names == {
-            "list_listeners", "add_listener", "stop_listener", "list_sessions", "list_artifacts", "list_commands",
+            "list_listeners", "add_listener", "stop_listener", "list_sessions",
+            "list_credentials", "get_credential_metadata", "add_credential_from_file",
+            "rotate_credential_from_file", "list_artifacts", "list_commands",
             "stop_session", "control_socks", "upload_artifact", "download_artifact",
             "download_artifact_to_file",
             "install_tool", "delete_artifact",
@@ -108,13 +110,15 @@ async def test_mcp_read_only_tools_use_teamserver_and_bound_results():
                        "host_artifact", "send_session_command", "sync_local_generators",
                        "generate_local_dropper", "add_listener", "stop_listener", "stop_session",
                        "control_socks", "upload_artifact", "download_artifact_to_file",
-                       "install_tool", "delete_artifact"})
+                       "install_tool", "delete_artifact", "add_credential_from_file",
+                       "rotate_credential_from_file"})
         assert all(tool.annotations and not tool.annotations.read_only_hint
                    for tool in tools.tools if tool.name in {
                        "host_artifact", "send_session_command", "sync_local_generators",
                        "generate_local_dropper", "add_listener", "stop_listener", "stop_session",
                        "control_socks", "upload_artifact", "download_artifact_to_file",
-                       "install_tool", "delete_artifact"})
+                       "install_tool", "delete_artifact", "add_credential_from_file",
+                       "rotate_credential_from_file"})
         assert factory_calls == []  # Discovery works while TeamServer is unavailable.
 
         listeners = (await client.call_tool("list_listeners", {"limit": 1})).structured_content
@@ -183,6 +187,135 @@ async def test_mcp_help_accepts_command_name_and_uses_teamserver_help_syntax():
     assert [request.command for request in fake.requests] == ["help loadModule", "help loadModule"]
     assert (fake.requests[0].session.beacon_hash, fake.requests[0].session.listener_hash) == (
         "beacon", "listener")
+
+
+@pytest.mark.anyio
+async def test_mcp_credential_metadata_and_private_file_import(tmp_path):
+    summary = pb.CredentialSummary(
+        credential_id="abcdef1234567890", display_name="CORP alice", type="password",
+        username="alice", domain="CORP", secret_fields=["password"], tags=["lab"],
+    )
+
+    class CredentialClient:
+        def __init__(self):
+            self.queries = []
+            self.gets = []
+            self.added = []
+            self.updated = []
+
+        def listCredentials(self, query):
+            self.queries.append(query)
+            return [summary]
+
+        def getCredential(self, credential_id, reveal_secret=False):
+            self.gets.append((credential_id, reveal_secret))
+            return pb.CredentialDetail(status=pb.OK, summary=summary,
+                                       secrets=[pb.CredentialSecret(name="password", value="never-return")])
+
+        def addCredential(self, request):
+            self.added.append(request)
+            return pb.OperationAck(status=pb.OK)
+
+        def updateCredential(self, request):
+            self.updated.append(request)
+            return pb.OperationAck(status=pb.OK)
+
+    secret_file = tmp_path / "private.json"
+    secret_file.write_text('{"secrets":{"password":"Secret123!"}}', encoding="utf-8")
+    secret_file.chmod(0o600)
+    fake = CredentialClient()
+    async with Client(build_server(lambda: fake), raise_exceptions=True) as client:
+        listed = (await client.call_tool("list_credentials", {
+            "credential_type": "password", "domain": "CORP", "limit": 1,
+        })).structured_content
+        assert listed["total"] == 1
+        assert listed["credentials"][0]["secret_fields"] == ["password"]
+        assert "secrets" not in listed["credentials"][0]
+        assert (fake.queries[0].type, fake.queries[0].domain) == ("password", "CORP")
+
+        metadata = (await client.call_tool("get_credential_metadata", {
+            "credential_id": summary.credential_id,
+        })).structured_content
+        assert metadata["credential"]["credential_id"] == summary.credential_id
+        assert "secrets" not in metadata["credential"]
+        assert fake.gets == [(summary.credential_id, False)]
+
+        added = (await client.call_tool("add_credential_from_file", {
+            "source_file": str(secret_file), "display_name": "CORP alice",
+            "credential_type": "password", "username": "alice", "domain": "CORP",
+        })).structured_content
+        assert added["ok"] is True
+        assert len(added["credential_id"]) == 16
+        assert added["secret_fields"] == ["password"]
+        assert fake.added[0].credential_id == added["credential_id"]
+        assert [(item.name, item.value) for item in fake.added[0].secrets] == [
+            ("password", "Secret123!")]
+
+        rotated = (await client.call_tool("rotate_credential_from_file", {
+            "credential_id": summary.credential_id, "source_file": str(secret_file),
+        })).structured_content
+        assert rotated == {"ok": True, "credential_id": summary.credential_id,
+                           "secret_fields": ["password"]}
+        assert fake.gets[-1] == (summary.credential_id, False)
+        assert fake.updated[0].replace_secrets is True
+        assert [(item.name, item.value) for item in fake.updated[0].secrets] == [
+            ("password", "Secret123!")]
+        assert (await client.call_tool("rotate_credential_from_file", {
+            "credential_id": "abcdef12", "source_file": str(secret_file),
+        })).is_error
+
+        for result in (listed, metadata, added, rotated):
+            assert "Secret123!" not in str(result)
+            assert "never-return" not in str(result)
+
+
+@pytest.mark.anyio
+async def test_mcp_credential_import_rejects_unsafe_files_and_invalid_values(tmp_path):
+    class CredentialClient:
+        def __init__(self):
+            self.added = []
+
+        def addCredential(self, request):
+            self.added.append(request)
+            return pb.OperationAck(status=pb.OK)
+
+    fake = CredentialClient()
+    source = tmp_path / "secrets.json"
+    source.write_text('{"secrets":{"password":"private"}}', encoding="utf-8")
+    source.chmod(0o644)
+    linked = tmp_path / "link.json"
+    linked.symlink_to(source)
+
+    async with Client(build_server(lambda: fake), raise_exceptions=True) as client:
+        arguments = {"source_file": str(source), "display_name": "test"}
+        assert (await client.call_tool("add_credential_from_file", arguments)).is_error
+        source.chmod(0o600)
+        assert (await client.call_tool("add_credential_from_file", {
+            **arguments, "source_file": str(linked),
+        })).is_error
+        for content in ('{"secrets":{}}', '{"secrets":{"bad name":"private"}}',
+                        '{"secrets":{"password":""}}', '{"secrets":{"password":"private"},"extra":1}'):
+            source.write_text(content, encoding="utf-8")
+            result = await client.call_tool("add_credential_from_file", arguments)
+            assert result.is_error
+            assert "private" not in str(result)
+        assert fake.added == []
+
+
+@pytest.mark.anyio
+async def test_mcp_command_catalog_exposes_vault_credential_filter():
+    class CatalogClient:
+        def listCommands(self, query):
+            command = pb.CommandSpec(name="makeToken", command_template="makeToken --vault {vault}")
+            argument = command.args.add(name="--vault", type="credential")
+            argument.credential_filter.type = "password"
+            return [command]
+
+    async with Client(build_server(CatalogClient), raise_exceptions=True) as client:
+        result = (await client.call_tool("list_commands", {})).structured_content
+        argument = result["commands"][0]["args"][0]
+        assert argument["credential_filter"] == {"type": "password", "include_expired": False}
+        assert argument["credential_filters"] == []
 
 
 @pytest.mark.anyio

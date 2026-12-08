@@ -11,6 +11,10 @@ Le point d'entrée `c2mcp` expose une interface MCP sur l'API gRPC du TeamServer
 | `stop_listener` | Demande l'arrêt d'un listener par son identifiant et renvoie le reçu du TeamServer. |
 | `list_sessions` | Sessions actives ou historique, âge de la dernière preuve de vie et estimation de disponibilité. |
 | `stop_session` | Demande l'arrêt d'une session par `beacon_hash` et `listener_hash` ; renvoie la route effectivement ciblée et l'état. |
+| `list_credentials` | Liste les métadonnées et noms de champs secrets du Vault, sans leurs valeurs. |
+| `get_credential_metadata` | Lit une entrée précise par son ID complet, sans révéler ses secrets. |
+| `add_credential_from_file` | Crée une entrée depuis un fichier de secrets privé sur l'hôte MCP, sans secret dans l'appel. |
+| `rotate_credential_from_file` | Remplace tous les champs secrets d'une entrée depuis un fichier privé sur l'hôte MCP. |
 | `list_artifacts` | Métadonnées du catalogue, filtrables par plateforme, architecture et cible, sans octets binaires. |
 | `download_artifact` | Lit un artefact par morceaux base64 et vérifie sa taille et son SHA-256 avec le catalogue. |
 | `download_artifact_to_file` | Récupère un artefact vérifié dans un nouveau fichier sur l'hôte MCP, sans écrasement. |
@@ -38,6 +42,26 @@ Les listes d'inventaire acceptent `offset` et `limit` (1 à 100), et renvoient `
 
 `list_sessions` expose `proof_age_seconds` et `liveness`. L'état `suspected_lost` signifie qu'aucune preuve de vie n'a été vue pendant `stale_after_seconds` (30 secondes par défaut) ; **ce n'est pas une preuve que le processus est mort**. Avec `expected_checkin_seconds`, le seuil devient `expected_checkin_seconds × 1,2 × missed_proofs` (3 preuves manquées par défaut), pour tenir compte de la gigue habituelle ; `missed_proofs_estimate` est aussi retourné. `state` reste l'état de cycle de vie déclaré par le TeamServer. Une session peut encore apparaître `SESSION_STATE_RUNNING` après l'arrêt brutal du processus ; vérifier `liveness` avant d'y envoyer une commande.
 
+### Credentials du Vault
+
+`list_credentials` accepte les filtres `credential_type`, `username`, `domain`, `target`, `protocol`, `tag`, `name_contains` et `include_expired`, ainsi que `offset` et `limit`. `get_credential_metadata` exige l'ID complet. Les deux outils renvoient les métadonnées et `secret_fields`, jamais les valeurs. `list_commands` expose aussi `credential_filter` et `credential_filters` pour les arguments `--vault` : vérifier le type attendu avant de choisir une entrée.
+
+Pour créer une entrée sans transmettre le secret dans la conversation ou les arguments MCP, préparer sur **l'hôte du processus MCP** un fichier UTF-8 privé au format `{"secrets":{"password":"<valeur>"}}`. Le fichier doit avoir un chemin absolu, appartenir à l'utilisateur qui lance `c2mcp`, être un fichier ordinaire de 64 Kio au maximum et avoir des permissions `0600` ou plus strictes ; les liens symboliques sont refusés. Cette importation est actuellement disponible sur un hôte MCP POSIX. Ne pas mettre ce fichier dans le dépôt. `add_credential_from_file` reçoit le chemin et les métadonnées non secrètes (`display_name`, `credential_type`, `username`, `domain`, `realm`, `target`, `protocol`, `description`, `expires_at`, `tags`) et retourne l'ID créé avec les seuls noms des champs secrets. `rotate_credential_from_file` reçoit cet ID complet et un nouveau fichier du même format : **tous** les anciens champs secrets sont remplacés par ceux du fichier. Garder dans le fichier l'ensemble des champs à conserver. Les fichiers restent locaux après l'opération ; l'opérateur gère leur suppression.
+
+Exemple de création locale sans secret dans la ligne de commande ou l'historique du terminal (choisir un **nouveau** chemin hors du dépôt) :
+
+```bash
+python3 - "$HOME/credential-import.json" <<'PY'
+import getpass, json, os, sys
+secret = getpass.getpass("Secret du Vault : ")
+fd = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+with os.fdopen(fd, "w", encoding="utf-8") as output:
+    json.dump({"secrets": {"password": secret}}, output)
+PY
+```
+
+Pour utiliser un credential, sélectionner sa fiche par métadonnées, consulter `list_commands` et `get_command_help` pour vérifier que la commande accepte `--vault`, puis envoyer par exemple `makeToken --vault cred:<credential_id_complet>` à la route choisie. Le TeamServer résout la référence avant l'envoi à la beacon. Le MCP ne révèle pas le secret, mais le TeamServer et la beacon l'utilisent en mémoire pour exécuter la commande. `makeToken`, `spawnAs`, `psExec`, `wmiExec`, `winRm`, `dcomExec`, `cimExec`, `taskScheduler` et `sshExec` acceptent actuellement `--vault`. Un mot de passe littéral dans `send_session_command` reste visible dans les arguments MCP et dans l'entrée durable du job ; utiliser la référence Vault pour ces commandes.
+
 `upload_artifact` prend `source_file`, chemin absolu vers un fichier sur la machine du processus MCP, et éventuellement `name`, `platform` et `arch` (`any` par défaut pour les deux derniers). Le résultat contient `ok`, `message`, `artifact_id`, `name`, `size` et `sha256` ; aucune donnée binaire n'est renvoyée. `delete_artifact` prend `artifact_id` et renvoie `ok`, `message` et cet identifiant. `list_artifacts` permet de consulter le catalogue après ces opérations. Un refus du TeamServer est retourné avec `ok=false`.
 
 `download_artifact` prend `artifact_id`, `offset` et `max_bytes` (1 à 4096). Il renvoie `data_base64`, `next_offset`, `total_size`, `complete` et `sha256`. Répéter avec `next_offset` jusqu'à `complete`, puis vérifier le SHA-256 des octets reconstitués. Le MCP vérifie aussi le contenu complet contre la taille et l'empreinte du catalogue avant chaque réponse. Le RPC TeamServer actuel télécharge encore l'artefact complet à chaque appel : pour les gros fichiers, une future lecture par blocs côté serveur évitera ces transferts répétés.
@@ -46,7 +70,7 @@ Pour un fichier volumineux, utiliser `download_artifact_to_file(artifact_id, des
 
 `install_tool` prend l'`artifact_id` d'un fichier déjà présent dans le catalogue et un `filename` simple (lettres, chiffres, point, tiret ou souligné). Le MCP télécharge cet artefact par son ID puis appelle `InstallTool` avec ses octets. L'installation actuelle écrit dans `Tools/Any/any` et remplace un fichier de même nom. Le résultat contient `ok`, `message`, l'ID de l'artefact source, `filename`, `size` et `sha256` lorsque le téléchargement a réussi. Le RPC d'installation ne renvoie pas l'ID du nouveau tool ; vérifier sa présence avec `list_artifacts(category="tool", scope="server", name_contains="<filename>")`. `delete_artifact` ne supprime pas les tools installés. L'installation ne vérifie pas encore la compatibilité du binaire avec une session.
 
-Pour trouver un module compatible avec une session, filtrer `list_artifacts` avec `category="module"`, `scope="beacon"`, `platform` et `arch` tirés de `list_sessions`. Le catalogue de `list_commands` contient `command_template`, `examples` et, pour les arguments de type artefact, `artifact_filter`. `get_command_help` accepte le **nom seul**, par exemple `loadModule` ou `whoami`; le MCP construit lui-même la requête `help <nom>` attendue par le TeamServer. `get_command_help(command="help")` donne l'aide générale.
+Pour trouver un module compatible avec une session, filtrer `list_artifacts` avec `category="module"`, `scope="beacon"`, `platform` et `arch` tirés de `list_sessions`. Le catalogue de `list_commands` contient `command_template`, `examples`, `artifact_filter` pour les arguments d'artefact et `credential_filter` pour ceux du Vault. `get_command_help` accepte le **nom seul**, par exemple `loadModule` ou `whoami`; le MCP construit lui-même la requête `help <nom>` attendue par le TeamServer. `get_command_help(command="help")` donne l'aide générale.
 
 `list_local_generators` et `sync_local_generators` prennent `kind="dropper"` ou `kind="shellcode"`, ainsi que `offset` et `limit`. Ils renvoient `modules`, `total`, `next_offset`, `cloned` et des `errors` avec `kind`, `source` et `message`. Ces outils utilisent le service local sans Qt et ne nécessitent pas de connexion au TeamServer. La découverte charge les modules Python au moment de l'appel ; `sync_local_generators` peut aussi effectuer des clones réseau. Les chemins suivent `C2_DROPPER_MODULES_DIR`, `C2_DROPPER_MODULES_CONF`, `C2_SHELLCODE_MODULES_DIR` et `C2_SHELLCODE_MODULES_CONF`, ou les chemins du client par défaut.
 

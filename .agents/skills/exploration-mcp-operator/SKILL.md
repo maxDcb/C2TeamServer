@@ -1,6 +1,6 @@
 ---
 name: exploration-mcp-operator
-description: Operate the Exploration C2 TeamServer through its MCP tools when asked to inspect or manage listeners, sessions, beacon commands, artifacts, generators, or SOCKS.
+description: Operate the Exploration C2 TeamServer through its MCP tools when asked to inspect or manage listeners, sessions, beacon commands, artifacts, credentials, generators, or SOCKS.
 ---
 
 # Operate Exploration C2 through MCP
@@ -18,6 +18,7 @@ Use the connected `c2mcp` tools for the operator's requested task. Confirm that 
 - Use `list_commands` for the command specification and `get_command_help` with the **name alone**, such as `whoami` or `loadModule`. Check the command template, arguments, platform, architecture, and examples rather than guessing syntax.
 - For a module command, inspect `list_modules` and, when a module must be found, filter `list_artifacts` by `category="module"`, `scope="beacon"`, session platform, and architecture. Matching names and architecture do not prove binary compatibility: load a DLL or shared object only when its provenance matches the beacon build. A successful `loadModule` job is not the result of the requested module command.
 - If a required parameter, target, or module provenance cannot be established from the request and inventory, ask for that missing fact. Do not substitute a different target or module.
+- For a credential-backed command, inspect its `credential_filter` in `list_commands` and its help. Use `list_credentials` and `get_credential_metadata` to select the full credential ID, then pass `--vault cred:<full_id>` to a command that advertises support. Never ask the MCP to reveal a secret or place a literal password in `send_session_command` for these commands. Keep the route explicit and follow its job as usual.
 
 ## Follow durable results
 
@@ -26,6 +27,8 @@ For `send_session_command`, `host_artifact`, and `control_socks`, supply and ret
 After listener, session, artifact, generator, or SOCKS actions, inspect the returned receipt and relevant inventory or job to establish the observed state. A `queued` job with `response_outlook="unlikely_while_stale"` has no reliable reply while its beacon is missing; keep its durable state distinct from this diagnosis. A `succeeded` session job means a response arrived; inspect the output to determine whether the requested operation worked. Do not claim that a requested stop, transfer, bind, or command completed from its submission receipt alone.
 
 For `upload_artifact`, `source_file` is a path on the machine running `c2mcp`. Use `download_artifact` with `next_offset` until `complete` to retrieve small binary data and verify the assembled SHA-256. For larger files, use `download_artifact_to_file` with a new absolute path on the MCP host; the tool verifies the catalog hash and never overwrites. To make an existing catalog artifact available as a TeamServer tool, call `install_tool` with its exact `artifact_id` and a basename, then verify it with `list_artifacts(category="tool", scope="server")`. Installation currently places tools in `Tools/Any/any` and replaces any file with the same name; inspect the catalog first when replacement matters. `delete_artifact` does not remove installed tools. `list_local_generators` only discovers installed modules; `sync_local_generators` may clone configured repositories. Use `generate_local_dropper` only after identifying the intended download and beacon listeners.
+
+For credential creation or rotation, have the operator prepare a private JSON file on the **MCP host** with a `secrets` object. Use `add_credential_from_file` with nonsecret metadata or `rotate_credential_from_file` with the full existing ID; never paste secret values into a tool argument or chat. The file must be owned by the MCP user, mode 0600 or stricter, regular, at most 64 KiB, and on a POSIX host. Rotation replaces the complete secret set, so confirm the file includes every field to retain. The MCP does not delete the source file. Verify the resulting metadata with `get_credential_metadata` without revealing values.
 
 For fast SOCKS transfers, after selecting a responsive session and recording its current sleep interval, send `sleep 0` to that exact route and wait for the command job to finish before `control_socks(action="bind")`. Restore the prior sleep interval after unbinding. Do not infer completion of either action from a queued receipt.
 

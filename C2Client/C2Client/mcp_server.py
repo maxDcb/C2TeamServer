@@ -8,11 +8,14 @@ from __future__ import annotations
 import base64
 import json
 import math
+import os
 from contextlib import redirect_stdout
 from hashlib import sha256
 from ipaddress import ip_address
 from pathlib import Path
 import re
+import secrets
+import stat
 import sys
 from tempfile import TemporaryDirectory
 from threading import Lock
@@ -38,6 +41,8 @@ READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotent
 PUBLISH = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False)
 COMMAND = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False)
 _TOOL_FILENAME = re.compile(r"[A-Za-z0-9_.-]+\Z")
+_SECRET_FIELD = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,63}\Z")
+_MAX_CREDENTIAL_FILE_BYTES = 65536
 
 
 def _validate_page(offset: int, limit: int) -> None:
@@ -146,6 +151,56 @@ def _artifact_filter(query: Any) -> dict[str, str]:
     return {key: str(getattr(query, key)) for key in (
         "category", "scope", "platform", "arch", "name_contains", "target", "runtime", "format",
     ) if getattr(query, key)}
+
+
+def _credential_summary(item: Any) -> dict[str, Any]:
+    fields = ("credential_id", "display_name", "type", "username", "domain", "realm",
+              "target", "protocol", "description", "created_at", "updated_at",
+              "last_used_at", "expires_at")
+    return {**{field: str(getattr(item, field)) for field in fields},
+            "tags": list(item.tags), "secret_fields": list(item.secret_fields)}
+
+
+def _credential_filter(query: Any) -> dict[str, Any]:
+    return {**{field: str(getattr(query, field)) for field in (
+                "type", "username", "domain", "target", "protocol", "tag", "name_contains")
+              if getattr(query, field)},
+            "include_expired": bool(query.include_expired)}
+
+
+def _credential_secrets_from_file(source_file: str) -> dict[str, str]:
+    """Read a private local JSON file without following its final symlink."""
+    if not isinstance(source_file, str) or not source_file.strip() \
+            or not Path(source_file).is_absolute():
+        raise ToolError("source_file must be an absolute path on the MCP host.")
+    if os.name != "posix" or not hasattr(os, "O_NOFOLLOW"):
+        raise ToolError("Private credential file import currently requires a POSIX MCP host.")
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
+    try:
+        descriptor = os.open(source_file, flags)
+        with os.fdopen(descriptor, "rb") as source:
+            info = os.fstat(source.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() \
+                    or info.st_mode & 0o077 or info.st_size > _MAX_CREDENTIAL_FILE_BYTES:
+                raise ToolError("Credential file must be a regular file owned by the MCP user, "
+                                "mode 0600 or stricter, and at most 64 KiB.")
+            raw = source.read(_MAX_CREDENTIAL_FILE_BYTES + 1)
+    except OSError as error:
+        raise ToolError("Could not read the private credential file on the MCP host.") from error
+    if len(raw) > _MAX_CREDENTIAL_FILE_BYTES:
+        raise ToolError("Credential file must be at most 64 KiB.")
+    try:
+        document = json.loads(raw.decode("utf-8"))
+    except (UnicodeError, ValueError) as error:
+        raise ToolError("Credential file must contain valid UTF-8 JSON.") from error
+    if not isinstance(document, dict) or set(document) != {"secrets"} \
+            or not isinstance(document["secrets"], dict) or not document["secrets"] \
+            or any(not isinstance(name, str) or not _SECRET_FIELD.fullmatch(name)
+                   or not isinstance(value, str) or not value
+                   for name, value in document["secrets"].items()):
+        raise ToolError("Credential file must contain a nonempty secrets object "
+                        "with named, nonempty string values.")
+    return document["secrets"]
 
 
 def _verified_artifact(operations: TeamServerOperations, artifact_id: str) -> tuple[Any, bytes, str]:
@@ -325,7 +380,7 @@ def build_server(client_factory: Callable[[], Any], *,
     @server.tool(annotations=COMMAND)
     def send_session_command(beacon_hash: str, listener_hash: str, command: str,
                              job_id: str = "") -> dict[str, str]:
-        """Submit a command to a session; use get_job and read_job_output to follow it."""
+        """Submit a session command, then follow its job. For supported credential commands, use --vault cred:<full_id> instead of a literal password."""
         if not beacon_hash.strip() or not listener_hash.strip() or not command.strip() \
                 or (job_id and not job_id.strip()):
             raise ToolError("beacon_hash, listener_hash and command are required; job_id cannot be blank.")
@@ -426,6 +481,103 @@ def build_server(client_factory: Callable[[], Any], *,
         )
         return read(lambda grpc_client: _session_ack(
             TeamServerOperations(grpc_client).stop_session(selector)))
+
+    @server.tool(annotations=READ_ONLY)
+    def list_credentials(credential_type: str = "", username: str = "", domain: str = "",
+                         target: str = "", protocol: str = "", tag: str = "",
+                         name_contains: str = "", include_expired: bool = False,
+                         offset: int = 0, limit: int = 50) -> dict[str, Any]:
+        """List Vault metadata and secret field names only; never return secret values."""
+        _validate_page(offset, limit)
+        if any(not isinstance(value, str) for value in (
+                credential_type, username, domain, target, protocol, tag, name_contains)) \
+                or not isinstance(include_expired, bool):
+            raise ToolError("Credential filters must be strings and include_expired a boolean.")
+
+        def fetch(grpc_client: Any) -> dict[str, Any]:
+            query = TeamServerApi_pb2.CredentialQuery(
+                type=credential_type, username=username, domain=domain, target=target,
+                protocol=protocol, tag=tag, name_contains=name_contains,
+                include_expired=include_expired,
+            )
+            items = TeamServerOperations(grpc_client).list_credentials(query)
+            return _page([_credential_summary(item) for item in items], offset, limit, "credentials")
+        return read(fetch)
+
+    @server.tool(annotations=READ_ONLY)
+    def get_credential_metadata(credential_id: str) -> dict[str, Any]:
+        """Get one Vault entry without revealing secret values; use its full credential_id."""
+        if not isinstance(credential_id, str) or not credential_id.strip():
+            raise ToolError("credential_id is required.")
+
+        def fetch(grpc_client: Any) -> dict[str, Any]:
+            detail = TeamServerOperations(grpc_client).get_credential(
+                credential_id.strip(), reveal_secret=False)
+            if detail.status != TeamServerApi_pb2.OK:
+                return {"ok": False, "message": str(detail.message)}
+            if detail.summary.credential_id != credential_id.strip():
+                raise ToolError("Use the full credential_id, not a prefix.")
+            return {"ok": True, "credential": _credential_summary(detail.summary)}
+        return read(fetch)
+
+    @server.tool(annotations=PUBLISH)
+    def add_credential_from_file(source_file: str, display_name: str,
+                                 credential_type: str = "password", username: str = "",
+                                 domain: str = "", realm: str = "", target: str = "",
+                                 protocol: str = "", description: str = "",
+                                 expires_at: str = "", tags: list[str] | None = None) -> dict[str, Any]:
+        """Import a credential from a private JSON file on the MCP host; secret values stay out of MCP arguments and results."""
+        fields = (display_name, credential_type, username, domain, realm, target,
+                  protocol, description, expires_at)
+        if any(not isinstance(value, str) for value in fields) \
+                or not display_name.strip() or not credential_type.strip() \
+                or tags is not None and (not isinstance(tags, list)
+                                        or any(not isinstance(tag, str) for tag in tags)):
+            raise ToolError("display_name and credential_type are required; metadata must be strings.")
+        secret_fields = _credential_secrets_from_file(source_file)
+        credential_id = secrets.token_hex(8)
+        request = TeamServerApi_pb2.CredentialUpsertRequest(
+            credential_id=credential_id, display_name=display_name.strip(),
+            type=credential_type.strip(), username=username, domain=domain, realm=realm,
+            target=target, protocol=protocol, description=description,
+            expires_at=expires_at, tags=tags or [], replace_secrets=True,
+        )
+        for name, value in secret_fields.items():
+            request.secrets.add(name=name, value=value)
+
+        def submit(grpc_client: Any) -> dict[str, Any]:
+            ack = TeamServerOperations(grpc_client).add_credential(request)
+            if ack.status != TeamServerApi_pb2.OK:
+                return {"ok": False, "message": "TeamServer rejected credential import."}
+            return {"ok": True, "credential_id": credential_id,
+                    "secret_fields": list(secret_fields)}
+        return read(submit)
+
+    @server.tool(annotations=COMMAND)
+    def rotate_credential_from_file(credential_id: str, source_file: str) -> dict[str, Any]:
+        """Replace all secret fields for one full Vault ID from a private local JSON file; no secret values are returned."""
+        if not isinstance(credential_id, str) or not credential_id.strip():
+            raise ToolError("credential_id is required.")
+        secret_fields = _credential_secrets_from_file(source_file)
+        selected_id = credential_id.strip()
+
+        def submit(grpc_client: Any) -> dict[str, Any]:
+            operations = TeamServerOperations(grpc_client)
+            detail = operations.get_credential(selected_id, reveal_secret=False)
+            if detail.status != TeamServerApi_pb2.OK:
+                return {"ok": False, "message": "Credential was not found."}
+            if detail.summary.credential_id != selected_id:
+                raise ToolError("Use the full credential_id, not a prefix.")
+            request = TeamServerApi_pb2.CredentialUpsertRequest(
+                credential_id=selected_id, replace_secrets=True)
+            for name, value in secret_fields.items():
+                request.secrets.add(name=name, value=value)
+            ack = operations.update_credential(request)
+            if ack.status != TeamServerApi_pb2.OK:
+                return {"ok": False, "message": "TeamServer rejected credential rotation."}
+            return {"ok": True, "credential_id": selected_id,
+                    "secret_fields": list(secret_fields)}
+        return read(submit)
 
     @server.tool(annotations=READ_ONLY)
     def list_artifacts(name_contains: str = "", category: str = "", offset: int = 0,
@@ -628,6 +780,9 @@ def build_server(client_factory: Callable[[], Any], *,
                     "artifact_filter": _artifact_filter(arg.artifact_filter)
                     if arg.HasField("artifact_filter") else None,
                     "artifact_filters": [_artifact_filter(query) for query in arg.artifact_filters],
+                    "credential_filter": _credential_filter(arg.credential_filter)
+                    if arg.HasField("credential_filter") else None,
+                    "credential_filters": [_credential_filter(query) for query in arg.credential_filters],
                     "completion_parents": list(arg.completion_parents),
                 } for arg in item.args],
             } for item in commands]
