@@ -61,3 +61,25 @@ def test_protocol_bindings_skips_stale_generated_build(monkeypatch, tmp_path):
     protocol_bindings._ensure_protocol_package_on_path()
 
     assert search_path == [str(fresh_root)]
+
+
+def test_protocol_bindings_honors_explicit_release_root_even_with_older_mtime(monkeypatch, tmp_path):
+    protocol_bindings = importlib.import_module("C2Client.protocol_bindings")
+    proto_file = tmp_path / "protocol" / "TeamServerApi.proto"
+    release_root = tmp_path / "installed" / "client" / "app"
+    package_file = release_root / "c2client_protocol" / "TeamServerApi_pb2.py"
+    proto_file.parent.mkdir(parents=True)
+    package_file.parent.mkdir(parents=True)
+    proto_file.write_text("same protocol", encoding="utf-8")
+    package_file.write_text("generated bindings", encoding="utf-8")
+    os.utime(proto_file, (300, 300))
+    os.utime(package_file, (100, 100))
+
+    search_path = []
+    monkeypatch.setattr(protocol_bindings, "_repo_root", lambda: tmp_path)
+    monkeypatch.setattr(protocol_bindings, "env_path", lambda _name: release_root)
+    monkeypatch.setattr(protocol_bindings.sys, "path", search_path)
+
+    protocol_bindings._ensure_protocol_package_on_path()
+
+    assert search_path == [str(release_root)]

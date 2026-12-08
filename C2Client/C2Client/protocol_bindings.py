@@ -64,9 +64,12 @@ def _candidate_protocol_roots() -> list[Path]:
 
 
 def _ensure_protocol_package_on_path() -> None:
+    # An explicitly selected installed release can have older file timestamps
+    # than a fresh checkout even when both use the same protocol schema.
+    explicit_root = env_path("C2_PROTOCOL_PYTHON_ROOT")
     for candidate in _candidate_protocol_roots():
         package_file = _package_file(candidate)
-        if not package_file.exists() or not _is_current_package(package_file):
+        if not package_file.exists() or (candidate != explicit_root and not _is_current_package(package_file)):
             continue
         candidate_str = str(candidate)
         if candidate_str not in sys.path:

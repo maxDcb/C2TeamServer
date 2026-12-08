@@ -49,6 +49,8 @@ Pour trouver un module compatible avec une session, filtrer `list_artifacts` ave
 
 ## Parcours assisté pour un agent externe
 
+La skill de dépôt [exploration-mcp-operator](../.agents/skills/exploration-mcp-operator/SKILL.md) décrit la stratégie de sélection de session, découverte de commande, suivi de job et restitution des preuves pour un agent utilisant directement les outils MCP. Elle est distincte des skills de l'assistant intégré au client, dont les noms d'outils diffèrent.
+
 Le script [scripts/mcp_operator.py](../scripts/mcp_operator.py) fournit un petit parcours JSON sur le MCP :
 
 ```bash
@@ -95,8 +97,22 @@ Fournir `C2_PASSWORD` par le mécanisme de secrets ou l'environnement du harness
 
 Après une installation de release, le point d'entrée se trouve sous `<prefix>/client/.venv/bin/c2mcp`. Utiliser `<prefix>/client/config/client.env` comme `C2_ENV_FILE` et `<prefix>/client/app` comme `C2_PROTOCOL_PYTHON_ROOT`. Le fichier `client.env` installé contient l'adresse, le certificat et le nom de l'opérateur, mais pas son mot de passe.
 
+### Ajouter le MCP à une installation 0.19.0 existante
+
+La release 0.19.0 ne contient pas encore `c2mcp`. Son protocole `TeamServerApi.proto` est identique à celui de cette branche : le client MCP peut donc utiliser les bindings Python installés sans recompiler le TeamServer ou les implants. Garder l'installation existante et préparer le client MCP dans un checkout séparé :
+
+```bash
+PREFIX="$HOME/.local/Exploration"             # adapter si --prefix a été utilisé
+REPO="$HOME/src/C2TeamServer-mcp"
+git clone --branch codex/mcp-readonly-lot1 --single-branch \
+  https://github.com/maxDcb/C2TeamServer.git "$REPO"
+uv sync --project "$REPO/C2Client" --locked --no-dev
+```
+
+Configurer un serveur STDIO dans le harness avec `command="$REPO/C2Client/.venv/bin/c2mcp"`, `C2_ENV_FILE="$PREFIX/client/config/client.env"` et `C2_PROTOCOL_PYTHON_ROOT="$PREFIX/client/app"`. Fournir `C2_PASSWORD` par le mécanisme de secrets ou l'environnement du harness. Tester `list_listeners` avant une opération sur une session. Pour Codex, copier `.agents/skills/exploration-mcp-operator` dans `~/.agents/skills/` si l'agent ne travaille pas directement dans ce checkout. Ce montage installe des dépendances Python dans le checkout ; il ne remplace ni le client graphique, ni le serveur, ni les données de l'installation existante.
+
 ## Génération locale des droppers
 
 La génération passe par `LocalGenerationService`, partagé par l'UI et le MCP. Le `DropperWorker(QObject)` de l'UI sert d'adaptateur pour exécuter ce service hors du fil de l'interface.
 
-Les skills d'un harness seront définis sur les outils réellement disponibles après validation de cette tranche. Voir [l'inventaire des capacités du client](mcp-ui-capability-inventory.md) pour les autres fonctions et leurs dépendances à Qt.
+Voir [l'inventaire des capacités du client](mcp-ui-capability-inventory.md) pour les autres fonctions et leurs dépendances à Qt.
