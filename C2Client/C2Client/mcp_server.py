@@ -36,6 +36,7 @@ from .operations import TeamServerOperations
 READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True)
 PUBLISH = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False)
 COMMAND = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False)
+_TOOL_FILENAME = re.compile(r"[A-Za-z0-9_.-]+\Z")
 
 
 def _validate_page(offset: int, limit: int) -> None:
@@ -460,6 +461,34 @@ def build_server(client_factory: Callable[[], Any], *,
                 "message": str(ack.message),
                 "artifact_id": str(ack.artifact_id),
                 "name": artifact_name,
+                "size": len(data),
+                "sha256": sha256(data).hexdigest(),
+            }
+        return read(submit)
+
+    @server.tool(annotations=COMMAND)
+    def install_tool(artifact_id: str, filename: str) -> dict[str, Any]:
+        """Install an existing TeamServer artifact under Tools/Any/any; an existing filename is replaced."""
+        if not isinstance(artifact_id, str) or not artifact_id.strip():
+            raise ToolError("artifact_id is required.")
+        if (not isinstance(filename, str) or filename in {"", ".", ".."}
+                or not _TOOL_FILENAME.fullmatch(filename)):
+            raise ToolError("filename must be a basename containing only letters, digits, dot, dash or underscore.")
+        source_id = artifact_id.strip()
+
+        def submit(grpc_client: Any) -> dict[str, Any]:
+            operations = TeamServerOperations(grpc_client)
+            artifact = operations.download_artifact(source_id)
+            if artifact.status != TeamServerApi_pb2.OK:
+                return {"ok": False, "message": str(artifact.message),
+                        "artifact_id": source_id, "filename": filename}
+            data = bytes(artifact.data)
+            ack = operations.install_tool(filename, data)
+            return {
+                "ok": ack.status == TeamServerApi_pb2.OK,
+                "message": str(ack.message),
+                "artifact_id": source_id,
+                "filename": filename,
                 "size": len(data),
                 "sha256": sha256(data).hexdigest(),
             }

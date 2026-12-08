@@ -13,6 +13,7 @@ Le point d'entrée `c2mcp` expose une interface MCP sur l'API gRPC du TeamServer
 | `stop_session` | Demande l'arrêt d'une session par `beacon_hash` et `listener_hash` ; renvoie la route effectivement ciblée et l'état. |
 | `list_artifacts` | Métadonnées du catalogue, filtrables par plateforme, architecture et cible, sans octets binaires. |
 | `upload_artifact` | Envoie un fichier local du processus MCP au catalogue et renvoie son `artifact_id`, sa taille et son SHA-256. |
+| `install_tool` | Installe un artefact existant dans les tools du TeamServer par son identifiant. |
 | `delete_artifact` | Supprime un artefact par son identifiant exact et renvoie le reçu du TeamServer. |
 | `list_commands` | Catalogue des commandes avec modèle de saisie, arguments, filtres d'artefacts et exemples. |
 | `get_command_help` | Syntaxe et exemples d'une commande désignée par son nom, avec une session optionnelle. |
@@ -36,6 +37,8 @@ Les listes d'inventaire acceptent `offset` et `limit` (1 à 100), et renvoient `
 `list_sessions` expose `proof_age_seconds` et `liveness`. L'état `suspected_lost` signifie qu'aucune preuve de vie n'a été vue pendant `stale_after_seconds` (30 secondes par défaut) ; **ce n'est pas une preuve que le processus est mort**. Ajuster ce seuil à la période de sommeil du beacon et à sa gigue. `state` reste l'état de cycle de vie déclaré par le TeamServer. Une session peut encore apparaître `SESSION_STATE_RUNNING` après l'arrêt brutal du processus ; vérifier `liveness` avant d'y envoyer une commande.
 
 `upload_artifact` prend `source_file`, chemin absolu vers un fichier sur la machine du processus MCP, et éventuellement `name`, `platform` et `arch` (`any` par défaut pour les deux derniers). Le résultat contient `ok`, `message`, `artifact_id`, `name`, `size` et `sha256` ; aucune donnée binaire n'est renvoyée. `delete_artifact` prend `artifact_id` et renvoie `ok`, `message` et cet identifiant. `list_artifacts` permet de consulter le catalogue après ces opérations. Un refus du TeamServer est retourné avec `ok=false`.
+
+`install_tool` prend l'`artifact_id` d'un fichier déjà présent dans le catalogue et un `filename` simple (lettres, chiffres, point, tiret ou souligné). Le MCP télécharge cet artefact par son ID puis appelle `InstallTool` avec ses octets. L'installation actuelle écrit dans `Tools/Any/any` et remplace un fichier de même nom. Le résultat contient `ok`, `message`, l'ID de l'artefact source, `filename`, `size` et `sha256` lorsque le téléchargement a réussi. Le RPC d'installation ne renvoie pas l'ID du nouveau tool ; vérifier sa présence avec `list_artifacts(category="tool", scope="server", name_contains="<filename>")`. `delete_artifact` ne supprime pas les tools installés. L'installation ne vérifie pas encore la compatibilité du binaire avec une session.
 
 Pour trouver un module compatible avec une session, filtrer `list_artifacts` avec `category="module"`, `scope="beacon"`, `platform` et `arch` tirés de `list_sessions`. Le catalogue de `list_commands` contient `command_template`, `examples` et, pour les arguments de type artefact, `artifact_filter`. `get_command_help` accepte le **nom seul**, par exemple `loadModule` ou `whoami`; le MCP construit lui-même la requête `help <nom>` attendue par le TeamServer. `get_command_help(command="help")` donne l'aide générale.
 

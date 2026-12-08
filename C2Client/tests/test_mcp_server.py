@@ -96,7 +96,7 @@ async def test_mcp_read_only_tools_use_teamserver_and_bound_results():
         names = {tool.name for tool in tools.tools}
         assert names == {
             "list_listeners", "add_listener", "stop_listener", "list_sessions", "list_artifacts", "list_commands",
-            "stop_session", "control_socks", "upload_artifact", "delete_artifact",
+            "stop_session", "control_socks", "upload_artifact", "install_tool", "delete_artifact",
             "get_command_help", "list_modules", "list_jobs", "get_job", "read_job_output",
             "host_artifact", "send_session_command", "list_local_generators", "sync_local_generators",
             "generate_local_dropper",
@@ -105,12 +105,12 @@ async def test_mcp_read_only_tools_use_teamserver_and_bound_results():
                    for tool in tools.tools if tool.name not in {
                        "host_artifact", "send_session_command", "sync_local_generators",
                        "generate_local_dropper", "add_listener", "stop_listener", "stop_session",
-                       "control_socks", "upload_artifact", "delete_artifact"})
+                       "control_socks", "upload_artifact", "install_tool", "delete_artifact"})
         assert all(tool.annotations and not tool.annotations.read_only_hint
                    for tool in tools.tools if tool.name in {
                        "host_artifact", "send_session_command", "sync_local_generators",
                        "generate_local_dropper", "add_listener", "stop_listener", "stop_session",
-                       "control_socks", "upload_artifact", "delete_artifact"})
+                       "control_socks", "upload_artifact", "install_tool", "delete_artifact"})
         assert factory_calls == []  # Discovery works while TeamServer is unavailable.
 
         listeners = (await client.call_tool("list_listeners", {"limit": 1})).structured_content
@@ -447,6 +447,51 @@ async def test_mcp_upload_and_delete_artifact_return_ack_and_exact_id(tmp_path):
 
 
 @pytest.mark.anyio
+async def test_mcp_install_tool_uses_existing_artifact_and_reports_outcomes():
+    class ToolClient:
+        def __init__(self):
+            self.downloads = []
+            self.installs = []
+
+        def downloadArtifact(self, artifact_id):
+            self.downloads.append(artifact_id)
+            if artifact_id == "missing":
+                return pb.ArtifactContent(status=pb.KO, message="Artifact not found.")
+            return pb.ArtifactContent(status=pb.OK, artifact_id=artifact_id, data=b"tool-bytes")
+
+        def installTool(self, request):
+            self.installs.append((request.filename, bytes(request.data)))
+            if request.filename == "rejected.exe":
+                return pb.OperationAck(status=pb.KO, message="Cannot write file.")
+            return pb.OperationAck(status=pb.OK, message="ok")
+
+    fake = ToolClient()
+    async with Client(build_server(lambda: fake), raise_exceptions=True) as client:
+        installed = (await client.call_tool("install_tool", {
+            "artifact_id": " artifact-1 ", "filename": "Rubeus.exe",
+        })).structured_content
+        missing = (await client.call_tool("install_tool", {
+            "artifact_id": "missing", "filename": "missing.exe",
+        })).structured_content
+        rejected = (await client.call_tool("install_tool", {
+            "artifact_id": "artifact-2", "filename": "rejected.exe",
+        })).structured_content
+
+    assert installed == {
+        "ok": True, "message": "ok", "artifact_id": "artifact-1",
+        "filename": "Rubeus.exe", "size": 10,
+        "sha256": "fd47b8c022387f493d291f522c51f49fcf20de4537f4751f8388281f6e493f8c",
+    }
+    assert missing == {"ok": False, "message": "Artifact not found.",
+                       "artifact_id": "missing", "filename": "missing.exe"}
+    assert rejected["ok"] is False
+    assert rejected["message"] == "Cannot write file."
+    assert fake.downloads == ["artifact-1", "missing", "artifact-2"]
+    assert fake.installs == [("Rubeus.exe", b"tool-bytes"),
+                             ("rejected.exe", b"tool-bytes")]
+
+
+@pytest.mark.anyio
 async def test_mcp_local_discovery_uses_service_without_connecting_to_teamserver():
     requests = []
 
@@ -629,6 +674,9 @@ async def test_invalid_mcp_arguments_are_rejected_before_connection():
             ("control_socks", {"action": "stop", "beacon_hash": "beacon"}),
             ("control_socks", {"action": "start", "job_id": "  "}),
             ("upload_artifact", {"source_file": "relative/file.bin"}),
+            ("install_tool", {"artifact_id": " ", "filename": "tool.exe"}),
+            ("install_tool", {"artifact_id": "artifact", "filename": "../tool.exe"}),
+            ("install_tool", {"artifact_id": "artifact", "filename": "tool name.exe"}),
             ("delete_artifact", {"artifact_id": "  "}),
             ("get_command_help", {"command": "help", "beacon_hash": "only-one"}),
             ("get_command_help", {"command": "loadModule Whoami.dll"}),

@@ -25,7 +25,7 @@ For `send_session_command`, `host_artifact`, and `control_socks`, supply and ret
 
 After listener, session, artifact, generator, or SOCKS actions, inspect the returned receipt and relevant inventory or job to establish the observed state. Do not claim that a requested stop, transfer, bind, or command completed from its submission receipt alone.
 
-For `upload_artifact`, `source_file` is a path on the machine running `c2mcp`. `list_local_generators` only discovers installed modules; `sync_local_generators` may clone configured repositories. Use `generate_local_dropper` only after identifying the intended download and beacon listeners.
+For `upload_artifact`, `source_file` is a path on the machine running `c2mcp`. To make an existing catalog artifact available as a TeamServer tool, call `install_tool` with its exact `artifact_id` and a basename, then verify it with `list_artifacts(category="tool", scope="server")`. Installation currently places tools in `Tools/Any/any` and replaces any file with the same name; inspect the catalog first when replacement matters. `delete_artifact` does not remove installed tools. `list_local_generators` only discovers installed modules; `sync_local_generators` may clone configured repositories. Use `generate_local_dropper` only after identifying the intended download and beacon listeners.
 
 Report the target route, action, terminal state, useful output, and `job_id` or artifact ID supporting each conclusion. State unresolved timeouts and uncertain outcomes explicitly. When a tool or result prevents the task, record the tool name, attempted inputs, returned error or state, and the missing capability so the MCP workflow can be improved.
 
