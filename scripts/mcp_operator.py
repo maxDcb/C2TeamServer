@@ -31,7 +31,7 @@ def guide() -> dict[str, Any]:
             "sessions: select beacon_hash; use listener_hash as a route hint when needed; inspect proof_age_seconds and liveness.",
             "help COMMAND: read usage, examples and compatible artifact filters.",
             "run --beacon-hash HASH --command 'COMMAND': submit and follow the job; --listener-hash is optional.",
-            "For a module command, add --ensure-module to load the compatible module first.",
+            "For a module command, load the matching TeamServer release artifact first unless --no-ensure-module is set.",
             "After a TeamServer restart, an exact 'Module already loaded' reply reconciles the module inventory.",
             "A queued job is not a result. Use cancel_job only while its task remains in the TeamServer queue.",
             "suspected_lost means the proof of life is late; it does not prove that the beacon stopped.",
@@ -40,7 +40,7 @@ def guide() -> dict[str, Any]:
         "examples": [
             "mcp_operator.py sessions",
             "mcp_operator.py help whoami",
-            "mcp_operator.py run --beacon-hash HASH --command whoami --ensure-module --text-encoding cp1252",
+            "mcp_operator.py run --beacon-hash HASH --command whoami --text-encoding cp1252",
         ],
         "environment": ["C2_IP", "C2_PORT", "C2_CERT_PATH", "C2_USERNAME", "C2_PASSWORD",
                         "C2_PROTOCOL_PYTHON_ROOT"],
@@ -80,6 +80,33 @@ async def inventory(session: ClientSession, tool: str, key: str,
         if next_offset <= offset:
             raise WorkflowError(f"{tool} returned a non-advancing page cursor.")
         offset = next_offset
+
+
+_MODULE_ALIASES = {
+    "ls": "listdirectory", "cd": "changedirectory", "ps": "listprocesses",
+    "pwd": "printworkingdirectory", "coffloader": "coff",
+}
+
+
+async def release_module_artifact(session: ClientSession, command_name: str,
+                                  platform: str, arch: str) -> dict[str, Any]:
+    module_name = _MODULE_ALIASES.get(command_name.casefold(), command_name.casefold())
+    suffix = ".dll" if platform == "windows" else ".so"
+    expected = (module_name if platform == "windows" else "lib" + module_name) + suffix
+    artifacts = await inventory(session, "list_artifacts", "artifacts", {
+        "name_contains": module_name, "category": "module", "scope": "beacon",
+        "target": "beacon", "runtime": "native", "platform": platform,
+        "arch": arch, "format": suffix[1:],
+    })
+    matches = [item for item in artifacts
+               if Path(item["name"]).name.casefold() == expected
+               and item["source"] == "release" and item.get("artifact_id")
+               and item.get("sha256")]
+    if len(matches) != 1:
+        raise WorkflowError(
+            f"Expected one TeamServer release module {expected} for {platform}/{arch}; "
+            f"found {len(matches)}. Inspect list_artifacts before loading.")
+    return matches[0]
 
 
 async def wait_job(session: ClientSession, job_id: str, timeout: float,
@@ -145,28 +172,48 @@ async def operate(session: ClientSession, args: argparse.Namespace) -> dict[str,
         raise WorkflowError(f"Session liveness is {target['liveness']}; refresh or use --allow-unconfirmed after checking the route.")
     if specification["requires_session"] is False:
         raise WorkflowError("This command does not target a beacon session.")
-    platform = "windows" if target["os"].casefold().startswith("windows") else "linux"
+    session_os = target["os"].casefold()
+    if session_os.startswith("windows"):
+        platform = "windows"
+    elif session_os.startswith("linux"):
+        platform = "linux"
+    else:
+        raise WorkflowError(f"Unsupported session OS {target['os']!r}; cannot select a module artifact.")
+    arch = {"amd64": "x64", "x86_64": "x64", "aarch64": "arm64"}.get(
+        target["arch"].casefold(), target["arch"].casefold())
     if specification["platforms"] and platform not in specification["platforms"] and "any" not in specification["platforms"]:
         raise WorkflowError(f"Command {command_name} is unavailable on {platform}.")
+    if specification.get("archs") and arch not in specification["archs"] and "any" not in specification["archs"]:
+        raise WorkflowError(f"Command {command_name} is unavailable on {arch}.")
 
     route = {"beacon_hash": args.beacon_hash}
     if args.listener_hash:
         route["listener_hash"] = args.listener_hash
     loaded: dict[str, Any] | None = None
+    module_artifact: dict[str, Any] | None = None
     module_state_reconciled = False
     if args.ensure_module and specification["kind"] == "module":
         modules = await inventory(session, "list_modules", "modules", route)
         if not any(item["name"].casefold() == specification["name"].casefold() and item["state"] == "loaded"
                    for item in modules):
+            module_artifact = await release_module_artifact(
+                session, specification["name"], platform, arch)
             submission = await call(session, "send_session_command", {
-                **route, "command": f"loadModule {specification['name']}",
+                **route, "command": f"loadModule {module_artifact['name']}",
             })
             loaded = await wait_job(session, submission["job_id"], args.timeout,
                                     args.text_encoding, args.include_base64)
-            if loaded["job"]["state"] != "succeeded" and "module already loaded" not in (
-                    loaded.get("output_text", "").casefold()):
-                return {"ok": False, "stage": "load_module", "module_job": loaded}
-            module_state_reconciled = loaded["job"]["state"] != "succeeded"
+            load_message = loaded.get("output_text", "").strip().casefold()
+            already_loaded = load_message.removeprefix("error:").strip() == "module already loaded"
+            if loaded["job"]["state"] != "succeeded" and not already_loaded:
+                return {"ok": False, "stage": "load_module", "module_artifact": module_artifact,
+                        "module_job": loaded}
+            module_state_reconciled = already_loaded
+            modules = await inventory(session, "list_modules", "modules", route)
+            if not any(item["name"].casefold() == specification["name"].casefold()
+                       and item["state"] == "loaded" for item in modules):
+                return {"ok": False, "stage": "verify_module", "module_artifact": module_artifact,
+                        "module_job": loaded, "error": "Module load was not confirmed by list_modules."}
 
     request = {**route, "command": canonical_command}
     if args.job_id:
@@ -179,6 +226,7 @@ async def operate(session: ClientSession, args: argparse.Namespace) -> dict[str,
         "session": target,
         "command": canonical_command,
         "module_job": loaded,
+        "module_artifact": module_artifact,
         "module_state_reconciled": module_state_reconciled,
         **completed,
     }
@@ -212,7 +260,12 @@ def main() -> int:
     command.add_argument("--beacon-hash", required=True)
     command.add_argument("--listener-hash", default="", help="Optional listener route hint.")
     command.add_argument("--command", required=True)
-    command.add_argument("--ensure-module", action="store_true")
+    module_group = command.add_mutually_exclusive_group()
+    module_group.add_argument("--ensure-module", dest="ensure_module", action="store_true",
+                              help="Load a matching release module when needed (default).")
+    module_group.add_argument("--no-ensure-module", dest="ensure_module", action="store_false",
+                              help="Send the command without loading its module.")
+    command.set_defaults(ensure_module=True)
     command.add_argument("--allow-unconfirmed", action="store_true")
     command.add_argument("--stale-after-seconds", type=int, default=30)
     command.add_argument("--text-encoding", choices=["utf-8", "cp1252", "latin-1"], default="utf-8")
