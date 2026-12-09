@@ -1,34 +1,34 @@
-# Investigation des chargements de modules sur une route SMB
+# SMB Route Module Loading Investigation
 
-Date : 2026-12-09. L'observation externe sur SQL07 était que `loadModule AssemblyExec.dll` et `loadModule Whoami.dll` restaient `queued`, tandis que `sleep 0` obtenait une réponse. La route SQL07 et ses journaux ne sont pas présents sur le TeamServer local ; cette investigation utilise une autre VM Windows du lab.
+Date: 2026-12-09. The external observation on SQL07 was that `loadModule AssemblyExec.dll` and `loadModule Whoami.dll` remained `queued`, while `sleep 0` received a response. The SQL07 route and its logs are unavailable on the local TeamServer; this investigation uses another Windows VM in the lab.
 
-## Contrat et limites du code
+## Code Contract and Limits
 
-- `loadModule` lit la DLL entière et la place dans `C2Message.data` (`core/modules/ModuleCmd/CommonCommand.hpp`). La route SMB transmet ensuite une enveloppe complète via `ListenerSmb` et `BeaconSmb` ; elle ne découpe pas le module en blocs.
-- La bibliothèque de pipe Windows du dépôt `C2Implant` (`libs/libPipeHandler/src/PipeHandler.cpp`) refuse les messages de plus de 64 Mio et donne 30 secondes à chaque E/S. Les buffers déclarés du pipe font 512 octets, mais ne constituent pas une limite de taille du message ; le code lit la longueur annoncée puis alloue le message complet.
-- Les DLL x64 de la livraison locale mesurent 125 440 octets (`Whoami.dll`), 165 376 octets (`AssemblyExec.dll`) et 4 667 392 octets (`SshExec.dll`). Leur taille seule ne démontre donc pas un dépassement de la limite de 64 Mio.
-- Les tests automatiques SMB existants vérifient l'enregistrement, une petite tâche et un petit résultat, mais pas un chargement de module ou un gros message (`core/beacon/tests/testBeaconSmb.cpp`).
+- `loadModule` reads the entire DLL into `C2Message.data` (`core/modules/ModuleCmd/CommonCommand.hpp`). The SMB route then sends the complete envelope through `ListenerSmb` and `BeaconSmb`; it does not split the module into chunks.
+- The Windows pipe library in `C2Implant` (`libs/libPipeHandler/src/PipeHandler.cpp`) rejects messages larger than 64 MiB and allows 30 seconds for each I/O operation. The declared pipe buffers are 512 bytes, but they do not limit message size: the code reads the advertised length and then allocates the full message.
+- The local release's x64 DLLs are 125,440 bytes (`Whoami.dll`), 165,376 bytes (`AssemblyExec.dll`), and 4,667,392 bytes (`SshExec.dll`). Their sizes alone therefore do not show that the 64 MiB limit was exceeded.
+- Existing automated SMB tests cover registration, a small task, and a small result, but not module loading or a large message (`core/beacon/tests/testBeaconSmb.cpp`).
 
-## Reproduction contrôlée
+## Controlled Reproduction
 
-Le TeamServer local exposait un beacon Windows TCP 0.19.0 réactif. La commande `listener start smb codexsmbprobe1209` a créé le listener enfant `NRFREBXj057YZrmoVkCEzMaNXAemWqMF`. Le binaire `BeaconSmb.exe` x64 de la même livraison a été copié sur la VM Windows ; son SHA-256 a été vérifié après copie. La route SQL07 n'a pas été modifiée.
+The local TeamServer had a responsive Windows TCP 0.19.0 beacon. The command `listener start smb codexsmbprobe1209` created the child listener `NRFREBXj057YZrmoVkCEzMaNXAemWqMF`. The x64 `BeaconSmb.exe` from the same release was copied to the Windows VM, and its SHA-256 was checked after copying. The SQL07 route was not changed.
 
-Le premier lancement WinRM ne persistait pas après la fermeture de la session. Une tâche planifiée sous `SYSTEM` a laissé le processus vivant et le pipe visible, mais aucun enfant ne s'est enregistré, avec `localhost` puis avec `.` comme hôte du pipe. La même tâche lancée sous le compte local `root` avec jeton élevé a enregistré immédiatement le beacon SMB `DW5uIGra88noYDIcIEPxzeg3nQu6vcRU`. Cette différence de contexte est observée ; elle ne prouve pas encore que l'ACL du pipe est la cause. Il faut relever les erreurs Win32 de connexion et d'E/S pour trancher.
+The first WinRM launch did not persist after the session closed. A scheduled task running as `SYSTEM` kept the process alive and the pipe visible, but no child registered, with either `localhost` or `.` as the pipe host. Running the same task as the elevated local `root` account immediately registered SMB beacon `DW5uIGra88noYDIcIEPxzeg3nQu6vcRU`. This difference in execution context was observed; it does not yet prove that the pipe ACL caused it. Win32 connection and I/O errors are needed to determine the cause.
 
-| Action sur le beacon SMB temporaire | Job | Résultat |
+| Action on temporary SMB beacon | Job | Result |
 | --- | --- | --- |
-| `sleep 0` | `c778ff429ef0435091fa1fc6cc4dd138` | `succeeded`, sortie `0ms`. |
-| `loadModule Whoami.dll`, 125 440 octets | `9bbcaa66a57d42ad82d0b1a51d950047` | `succeeded`, sortie `Success`, environ 3 s. |
-| `whoami` | `8f6be66cc3034a77860e647a3a5e2d68` | `succeeded`, identité et groupes retournés, environ 2 s. |
-| `loadModule AssemblyExec.dll`, 165 376 octets | `ece857e3400b4804bd57e87f5daf5b25` | `succeeded`, sortie `Success`, environ 3,3 s. Aucun outil n'a été exécuté. |
-| `loadModule SshExec.dll`, 4 667 392 octets | `db4923afd126481bbd817e233643ef2b` | `succeeded`, sortie `Success`, environ 9 s. Aucun outil n'a été exécuté. |
+| `sleep 0` | `c778ff429ef0435091fa1fc6cc4dd138` | `succeeded`, output `0ms`. |
+| `loadModule Whoami.dll`, 125,440 bytes | `9bbcaa66a57d42ad82d0b1a51d950047` | `succeeded`, output `Success`, about 3 s. |
+| `whoami` | `8f6be66cc3034a77860e647a3a5e2d68` | `succeeded`, identity and groups returned, about 2 s. |
+| `loadModule AssemblyExec.dll`, 165,376 bytes | `ece857e3400b4804bd57e87f5daf5b25` | `succeeded`, output `Success`, about 3.3 s. No tool was executed. |
+| `loadModule SshExec.dll`, 4,667,392 bytes | `db4923afd126481bbd817e233643ef2b` | `succeeded`, output `Success`, about 9 s. No tool was executed. |
 
-Une commande `end` soumise ensuite sous le job `ab0f8b515be248c0ab93a0727f4db4f5` est restée `queued`. Le processus enfant a disparu ; `get_job` a indiqué `suspected_lost` et `cancel_job` a été refusé avec « Task is no longer in the TeamServer queue; delivery or execution may have started ». La livraison du `end` est donc plausible mais non confirmée par un reçu du beacon. Ce constat est distinct de la réussite des chargements ; il ne démontre pas que le gros module a causé la perte de la réponse finale.
+An `end` command submitted afterward as job `ab0f8b515be248c0ab93a0727f4db4f5` remained `queued`. The child process disappeared; `get_job` reported `suspected_lost`, and `cancel_job` was refused with “Task is no longer in the TeamServer queue; delivery or execution may have started”. Delivery of `end` is therefore plausible, but no beacon receipt confirms it. This observation is separate from the successful module loads and does not show that the large module caused the missing final response.
 
-## Conclusion et suite ciblée
+## Conclusion and Targeted Follow-up
 
-Sur ce couple de binaires et cette VM, le chargement SMB fonctionne pour les deux DLL citées et pour un module de 4,67 Mio. Une limite de taille fixe sous 4,67 Mio ne peut pas expliquer à elle seule le cas SQL07. Les causes encore ouvertes sont notamment l'accès au pipe selon le compte et l'hôte, un délai ou échec d'E/S sur cette route particulière, une différence de build ou d'architecture de la beacon SQL07, et une tâche livrée dont le résultat n'est jamais remonté. `queued` ne distingue pas ces étapes.
+With these binaries and this VM, SMB loading succeeded for both DLLs reported in the SQL07 case and for a 4.67 MiB module. A fixed size limit below 4.67 MiB cannot, by itself, explain the SQL07 observation. Remaining possibilities include pipe access depending on account and host, an I/O delay or failure on that particular route, a build or architecture mismatch on the SQL07 beacon, and a task that was delivered but whose result was never returned. `queued` does not distinguish these stages.
 
-Avant de découper les modules en blocs, reproduire sur SQL07 avec : identité, architecture, révision du binaire beacon et du module ; taille exacte du message ; horodatages par saut TeamServer → parent → pipe → enfant puis retour ; codes `GetLastError` et octets transférés dans `PipeHandler`. Comparer le même binaire SMB lancé sous `SYSTEM` et sous un compte utilisateur, localement puis depuis l'hôte du parent. Tester séparément un transfert de fichier inoffensif de taille croissante et un chargement de module pour distinguer transport et chargeur mémoire. Ajouter ensuite un test automatique Windows de gros message SMB et d'échec à chaque étape. Un transfert par blocs avec SHA-256 se justifierait si un seuil ou une interruption de transfert est mesuré.
+Before implementing chunked module transfer, reproduce the case on SQL07 and collect: identity, architecture, beacon and module binary revisions; exact message size; timestamps for each hop from TeamServer to parent, pipe, and child, then back; and `GetLastError` codes and transferred byte counts in `PipeHandler`. Compare the same SMB binary running as `SYSTEM` and as a user account, first locally and then from the parent's host. Separately test a harmless file transfer with increasing sizes and a module load to distinguish transport from the memory loader. Then add an automated Windows test for a large SMB message and failures at each stage. Chunked transfer with SHA-256 would be justified if a size threshold or transfer interruption is measured.
 
-Le beacon enfant, son listener SMB, la tâche planifiée, le fichier temporaire et le serveur HTTP de copie ont été retirés. Les deux sessions TCP préexistantes restent réactives. Le job `end` reste dans l'historique durable avec son état incertain.
+The child beacon, its SMB listener, scheduled task, temporary file, and copy HTTP server were removed. Both pre-existing TCP sessions remain responsive. The `end` job remains in durable history with an uncertain outcome.
