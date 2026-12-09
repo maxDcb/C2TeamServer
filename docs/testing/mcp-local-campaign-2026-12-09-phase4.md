@@ -18,3 +18,5 @@ Date : 2026-12-09. Tests sur le TeamServer isolé de `build-codex-scratch/mcp-ca
 3. **La suppression de credential n'est pas exposée au MCP.** Le catalogue permet l'ajout, la liste, la lecture de métadonnées et la rotation, mais pas `delete_credential`, bien que l'API TeamServer et le client gRPC le prennent en charge. La suppression des entrées temporaires a donc exigé un client gRPC direct. Ajouter un outil MCP typé de suppression avec ID complet et tests de validation faciliterait le cycle de vie du Vault.
 
 Le parcours SOCKS et les modules simples sont validés sur les deux plateformes concernées. L'usage opérationnel d'une référence Vault dans un module distant reste **non validé** ; les échecs ci-dessus doivent être reproduits et isolés avant de conclure à un défaut du MCP ou du TeamServer. Aucun réglage de la VM Kali n'a été changé pour ces tests.
+
+L'[investigation ultérieure](mcp-local-campaign-2026-12-09-remote-modules-investigation.md) a isolé l'incompatibilité du résultat `sshExec` livré en 0.19.0 et confirmé un refus d'accès WinRM indépendant du MCP.
