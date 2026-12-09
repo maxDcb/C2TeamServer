@@ -145,9 +145,11 @@ Fournir `C2_PASSWORD` par le mécanisme de secrets ou l'environnement du harness
 
 Après une installation de release, le point d'entrée se trouve sous `<prefix>/client/.venv/bin/c2mcp`. Utiliser `<prefix>/client/config/client.env` comme `C2_ENV_FILE` et `<prefix>/client/app` comme `C2_PROTOCOL_PYTHON_ROOT`. Le fichier `client.env` installé contient l'adresse, le certificat et le nom de l'opérateur, mais pas son mot de passe.
 
-### Ajouter le MCP à une installation 0.19.0 existante
+### Mettre à jour le MCP d'une installation 0.19.0
 
-La release 0.19.0 ne contient pas encore `c2mcp`. Son protocole `TeamServerApi.proto` est identique à celui de cette branche : le client MCP peut donc utiliser les bindings Python installés sans recompiler le TeamServer ou les implants. Garder l'installation existante et préparer le client MCP dans un checkout séparé :
+La release 0.19.0 ne contient pas encore `c2mcp`. Depuis cette release, le protocole gRPC a évolué : les champs de phase de file de `get_job` et l'état de confiance de `list_modules` exigent un TeamServer et des bindings Python générés depuis **le même commit** que le client MCP. Une installation 0.19.0 peut encore servir à des essais limités avec les anciennes capacités ; elle ne valide pas les nouveaux champs ni les nouveaux RPC.
+
+Pour préparer le client dans un checkout séparé :
 
 ```bash
 PREFIX="$HOME/.local/Exploration"             # adapter si --prefix a été utilisé
@@ -157,7 +159,7 @@ git clone --branch codex/mcp-readonly-lot1 --single-branch \
 uv sync --project "$REPO/C2Client" --locked --no-dev
 ```
 
-Configurer un serveur STDIO dans le harness avec `command="$REPO/C2Client/.venv/bin/c2mcp"`, `C2_ENV_FILE="$PREFIX/client/config/client.env"` et `C2_PROTOCOL_PYTHON_ROOT="$PREFIX/client/app"`. Fournir `C2_PASSWORD` par le mécanisme de secrets ou l'environnement du harness. Tester `list_listeners` avant une opération sur une session. Pour Codex, copier `.agents/skills/exploration-mcp-operator` dans `~/.agents/skills/` si l'agent ne travaille pas directement dans ce checkout. Ce montage installe des dépendances Python dans le checkout ; il ne remplace ni le client graphique, ni le serveur, ni les données de l'installation existante.
+Pour exploiter toutes les capacités, compiler et déployer le TeamServer et les bindings Python de ce checkout selon [Build](build.md), puis définir `C2_PROTOCOL_PYTHON_ROOT="$REPO/build-codex-scratch/generated/python_protocol"`. Configurer le serveur STDIO avec `command="$REPO/C2Client/.venv/bin/c2mcp"` et `C2_ENV_FILE="$PREFIX/client/config/client.env"`. Fournir `C2_PASSWORD` par le mécanisme de secrets ou l'environnement du harness. Vérifier `list_listeners`, `get_job` et `list_modules` après redémarrage de la connexion MCP. Pour Codex, copier `.agents/skills/exploration-mcp-operator` dans `~/.agents/skills/` si l'agent ne travaille pas directement dans ce checkout. Les implants 0.19.0 peuvent se connecter à ce serveur pour les essais de protocole ; les nouveaux binaires d'implants doivent être validés séparément avant la prochaine release.
 
 ## Génération locale des droppers
 

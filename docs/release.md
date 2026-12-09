@@ -1,5 +1,24 @@
 # Release Packaging
 
+## Prepare a Coordinated Release
+
+Keep `C2Core` and both implant repositories on `master`. Update and pin the
+same published `C2Core` commit in C2TeamServer, C2Implant, and C2LinuxImplant;
+check the pins with `python3 scripts/check-submodule-alignment.py` as described
+in [Submodule release policy](submodule-release-policy.md). Build and test the
+TeamServer and both implant parents before creating release tags. The Windows
+implant requires the Windows CI matrix (x64, x86, ARM64); the Linux implant
+requires its Linux build, CTest suite, and deliverable validation.
+
+Publish and verify the implant release archives first. Only then update
+`packaging/release_inputs.json` with the new tag, exact commit and SHA-256 for
+each archive, import them into clean TeamServer staging, and run the complete
+bundle validation below. Keep the existing manifest unchanged while the new
+archives are not yet available. A TeamServer tag must match `release_tag` in
+that manifest; tagging a commit with the old manifest would combine different
+versions. Verify the MCP client and generated gRPC bindings come from the same
+TeamServer revision as the server in the bundle.
+
 ## Stage TeamServer Release
 
 ```bash
