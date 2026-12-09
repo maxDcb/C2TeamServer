@@ -10,6 +10,8 @@ Avec ce même serveur et ces mêmes paramètres, le module Linux **livré en 0.1
 
 Une correction ciblée dans `core/modules/SshExec/SshExec.cpp` accepte `-1` comme succès **seulement si la réponse porte une sortie**. Un `-1` sans sortie reste une erreur. Un test couvre les deux cas. Cette correction est compilée et testée localement ; le TeamServer isolé déjà lancé n'a pas été redémarré avec le nouveau module serveur, donc le rejeu MCP de bout en bout avec le correctif reste à faire lors de son déploiement. Le `sshd` temporaire et les entrées Vault de test ont été supprimés.
 
+Ce rejeu a ensuite été effectué après un [redémarrage normal du TeamServer](mcp-local-campaign-2026-12-09-phase4-closure.md) : le job `sshExec --vault` a réussi et a renvoyé `kali` avec `ExitCode: 0`.
+
 ## `winRm` : deux causes isolées
 
 La beacon Windows initiale (`zD5urjme…`, PID 8172) tourne avec un jeton **MEDIUM** : `whoami /groups` y indique `BUILTIN\Administrateurs` comme « groupe utilisé pour les refus uniquement ». Depuis ce contexte, `Invoke-Command` et `winrs` vers `localhost` ou `127.0.0.1` échouent avec `AccessDenied` / `0x80070005`, comme le job MCP `b75b5b7019e64e09b3c724c5635d1367` (`Failed to create WinRM shell.`). Le journal WinRM contient `CreateShell` en échec avec code 5 et un événement d'authentification 162. `Test-WSMan` sans authentification ne vérifiait que la disponibilité du service.

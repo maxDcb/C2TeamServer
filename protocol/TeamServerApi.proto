@@ -6,6 +6,7 @@ package teamserverapi;
 service TeamServerApi
 {
   rpc Authenticate(AuthRequest) returns (AuthResponse) {}
+  rpc GetServerInfo(Empty) returns (ServerInfoResponse) {}
 
   rpc ListListeners(Empty) returns (stream Listener) {}
   rpc AddListener(Listener) returns (OperationAck) {}
@@ -75,6 +76,13 @@ enum SessionState
 
 message Empty
 {
+}
+
+message ServerInfoResponse
+{
+  string version = 1;
+  string source_revision = 2;
+  bool source_dirty = 3;
 }
 
 

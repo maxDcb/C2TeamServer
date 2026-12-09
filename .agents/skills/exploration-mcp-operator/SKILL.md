@@ -9,11 +9,15 @@ Use the connected `c2mcp` tools for the operator's requested task. Confirm that 
 
 ## Choose and verify the route
 
+Call `get_service_info` first to identify the loaded MCP and connected TeamServer build. If the TeamServer identity is unavailable, record that before interpreting compatibility results.
+
 1. Use `list_listeners` and `list_sessions` to identify the requested beacon. Follow `next_offset` until the relevant record is found; do not silently choose the first beacon when several match. If one beacon has several routes, supply the intended `listener_hash` as a hint and check the returned state.
 2. Check `state`, `liveness`, and `proof_age_seconds`. `suspected_lost` means a late proof of life, not confirmed death; when the beacon's sleep is known, set `expected_checkin_seconds` and `missed_proofs` to assess several missed polls. A `RUNNING` state alone does not establish that the beacon can receive commands. If availability remains doubtful, report it before submitting another beacon job.
 3. Keep the `beacon_hash` in every session-scoped call. Include the listener hint when route choice matters. Recheck the beacon and its routes if the inventory changes.
 
 ## Discover before sending a beacon command
+
+For temporary Vault entries, use `delete_credential` with the full ID after the test and verify their disappearance with `list_credentials`. This does not remove a private source file from the MCP host.
 
 - Use `list_commands` for the command specification and `get_command_help` with the **name alone**, such as `whoami` or `loadModule`. Check the command template, arguments, platform, architecture, and examples rather than guessing syntax.
 - For a module command, inspect `list_modules` and, when a module must be found, filter `list_artifacts` by `category="module"`, `scope="beacon"`, session platform, and architecture. Matching names and architecture do not prove binary compatibility: load a DLL or shared object only when its provenance matches the beacon build. A successful `loadModule` job is not the result of the requested module command.

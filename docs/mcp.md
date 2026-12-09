@@ -6,6 +6,7 @@ Le point d'entrée `c2mcp` expose une interface MCP sur l'API gRPC du TeamServer
 
 | Outil | Données retournées |
 | --- | --- |
+| `get_service_info` | Version du processus MCP chargé et identité du build TeamServer connecté. |
 | `list_listeners` | Identifiants, adresses, états et nombre de sessions des listeners, sans leurs jetons. |
 | `add_listener` | Crée un listener et renvoie le reçu du TeamServer avec son identifiant et son état. |
 | `stop_listener` | Demande l'arrêt d'un listener par son identifiant et renvoie le reçu du TeamServer. |
@@ -15,6 +16,7 @@ Le point d'entrée `c2mcp` expose une interface MCP sur l'API gRPC du TeamServer
 | `get_credential_metadata` | Lit une entrée précise par son ID complet, sans révéler ses secrets. |
 | `add_credential_from_file` | Crée une entrée depuis un fichier de secrets privé sur l'hôte MCP, sans secret dans l'appel. |
 | `rotate_credential_from_file` | Remplace tous les champs secrets d'une entrée depuis un fichier privé sur l'hôte MCP. |
+| `delete_credential` | Supprime une entrée du Vault par son ID complet, sans exposer de secret. |
 | `list_artifacts` | Métadonnées du catalogue, filtrables par plateforme, architecture et cible, sans octets binaires. |
 | `download_artifact` | Lit un artefact par morceaux base64 et vérifie sa taille et son SHA-256 avec le catalogue. |
 | `download_artifact_to_file` | Récupère un artefact vérifié dans un nouveau fichier sur l'hôte MCP, sans écrasement. |
@@ -37,6 +39,8 @@ Le point d'entrée `c2mcp` expose une interface MCP sur l'API gRPC du TeamServer
 
 Les listes d'inventaire acceptent `offset` et `limit` (1 à 100), et renvoient `next_offset` lorsqu'une autre page existe. `list_jobs` reprend `next_created_at` et `next_job_id` du TeamServer. `read_job_output` renvoie `next_offset`, `total_size` et `complete` pour lire une sortie par morceaux.
 
+`serverInfo.version` dans la négociation MCP contient la version du paquet client et une empreinte du code MCP chargé au démarrage. `get_service_info` renvoie cette même valeur et, après authentification, la version CMake, le commit source complet et l'indicateur `source_dirty` du TeamServer. Le projet utilise encore `0.0.0` comme version CMake : le commit et `source_dirty` identifient le build de développement. Sur un ancien TeamServer sans `GetServerInfo`, l'outil indique que l'identité distante est indisponible ; la version MCP reste visible. Une mise à jour des fichiers sur disque ne change pas la version d'un processus déjà lancé : relancer le processus pour vérifier le nouveau code.
+
 `add_listener` prend `listener_type` (`http`, `https`, `tcp`, `dns` ou `github`) et les champs adaptés : `ip` et `port` pour HTTP/HTTPS/TCP, `domain` et `port` pour DNS, `project` et `token` pour GitHub. Le type doit être disponible sur le TeamServer connecté. Le jeton GitHub n'est pas repris dans le résultat. `stop_listener` prend `listener_hash`. Les deux résultats contiennent `ok`, `message`, `listener_hash` et `state` ; un état `LISTENER_STATE_STOPPING` indique que l'arrêt est en cours. Un refus métier du TeamServer donne `ok=false` et son message. Vérifier ensuite l'état courant avec `list_listeners`.
 
 `stop_session` prend `beacon_hash` et un `listener_hash` facultatif. Le TeamServer choisit la route active unique du beacon sans indice ; si plusieurs routes sont possibles, indiquer le listener souhaité. Son résultat contient `ok`, `message`, les identifiants de session et de route résolus par le TeamServer, ainsi que `state`. Un état `SESSION_STATE_STOPPING` indique une demande d'arrêt en cours ; consulter `list_sessions` ou son historique pour vérifier la suite.
@@ -46,6 +50,8 @@ Les listes d'inventaire acceptent `offset` et `limit` (1 à 100), et renvoient `
 ### Credentials du Vault
 
 `list_credentials` accepte les filtres `credential_type`, `username`, `domain`, `target`, `protocol`, `tag`, `name_contains` et `include_expired`, ainsi que `offset` et `limit`. `get_credential_metadata` exige l'ID complet. Les deux outils renvoient les métadonnées et `secret_fields`, jamais les valeurs. `list_commands` expose aussi `credential_filter` et `credential_filters` pour les arguments `--vault` : vérifier le type attendu avant de choisir une entrée.
+
+Après usage, `delete_credential(credential_id=<ID complet>)` vérifie l'ID exact puis supprime l'entrée. Relire `list_credentials` pour confirmer sa disparition. Un préfixe d'ID est refusé ; la suppression ne modifie pas les fichiers privés d'import sur l'hôte MCP.
 
 Pour créer une entrée sans transmettre le secret dans la conversation ou les arguments MCP, préparer sur **l'hôte du processus MCP** un fichier UTF-8 privé au format `{"secrets":{"password":"<valeur>"}}`. Le fichier doit avoir un chemin absolu, appartenir à l'utilisateur qui lance `c2mcp`, être un fichier ordinaire de 64 Kio au maximum et avoir des permissions `0600` ou plus strictes ; les liens symboliques sont refusés. Cette importation est actuellement disponible sur un hôte MCP POSIX. Ne pas mettre ce fichier dans le dépôt. `add_credential_from_file` reçoit le chemin et les métadonnées non secrètes (`display_name`, `credential_type`, `username`, `domain`, `realm`, `target`, `protocol`, `description`, `expires_at`, `tags`) et retourne l'ID créé avec les seuls noms des champs secrets. `rotate_credential_from_file` reçoit cet ID complet et un nouveau fichier du même format : **tous** les anciens champs secrets sont remplacés par ceux du fichier. Garder dans le fichier l'ensemble des champs à conserver. Les fichiers restent locaux après l'opération ; l'opérateur gère leur suppression.
 

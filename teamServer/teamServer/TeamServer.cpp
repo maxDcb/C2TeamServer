@@ -45,6 +45,16 @@ using namespace std::placeholders;
 
 using json = nlohmann::json;
 
+#ifndef C2_TEAMSERVER_VERSION
+#define C2_TEAMSERVER_VERSION "unknown"
+#endif
+#ifndef C2_TEAMSERVER_SOURCE_REVISION
+#define C2_TEAMSERVER_SOURCE_REVISION "unknown"
+#endif
+#ifndef C2_TEAMSERVER_SOURCE_DIRTY
+#define C2_TEAMSERVER_SOURCE_DIRTY 1
+#endif
+
 inline bool port_in_use(unsigned short port)
 {
 
@@ -344,6 +354,17 @@ grpc::Status TeamServer::Authenticate(grpc::ServerContext* context, const teamse
 #endif
     }
     return status;
+}
+
+grpc::Status TeamServer::GetServerInfo(grpc::ServerContext* context, const teamserverapi::Empty*, teamserverapi::ServerInfoResponse* response)
+{
+    auto authStatus = ensureAuthenticated(context);
+    if (!authStatus.ok())
+        return authStatus;
+    response->set_version(C2_TEAMSERVER_VERSION);
+    response->set_source_revision(C2_TEAMSERVER_SOURCE_REVISION);
+    response->set_source_dirty(C2_TEAMSERVER_SOURCE_DIRTY != 0);
+    return grpc::Status::OK;
 }
 
 // Get the list of liseteners from primary listeners

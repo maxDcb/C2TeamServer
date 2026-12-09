@@ -9,6 +9,7 @@ import base64
 import json
 import math
 import os
+from importlib.metadata import PackageNotFoundError, version as package_version
 from contextlib import redirect_stdout
 from hashlib import sha256
 from ipaddress import ip_address
@@ -43,6 +44,21 @@ COMMAND = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHi
 _TOOL_FILENAME = re.compile(r"[A-Za-z0-9_.-]+\Z")
 _SECRET_FIELD = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,63}\Z")
 _MAX_CREDENTIAL_FILE_BYTES = 65536
+
+
+def _loaded_mcp_version() -> str:
+    try:
+        release = package_version("C2Client")
+    except PackageNotFoundError:
+        release = "0.0.0"
+    try:
+        fingerprint = sha256(Path(__file__).read_bytes()).hexdigest()[:12]
+    except OSError:
+        return release
+    return f"{release}+{fingerprint}"
+
+
+MCP_VERSION = _loaded_mcp_version()
 
 
 def _validate_page(offset: int, limit: int) -> None:
@@ -264,7 +280,7 @@ def build_server(client_factory: Callable[[], Any], *,
                  generation_service_factory: Callable[[Any, Sequence[Any], Sequence[Any]], LocalGenerationService]
                  | None = None) -> MCPServer:
     """Create the MCP server; connect to TeamServer only on the first tool call."""
-    server = MCPServer("Exploration C2")
+    server = MCPServer("Exploration C2", version=MCP_VERSION)
     client_lock = Lock()
     client: Any | None = None
 
@@ -282,6 +298,26 @@ def build_server(client_factory: Callable[[], Any], *,
             raise ToolError(f"TeamServer RPC failed: {error.code().name}.") from error
         except (OSError, ValueError) as error:
             raise ToolError(f"TeamServer request failed: {error}") from error
+
+    @server.tool(annotations=READ_ONLY)
+    def get_service_info() -> dict[str, Any]:
+        """Identify the loaded MCP source and the connected TeamServer build."""
+        def fetch(grpc_client: Any) -> dict[str, Any]:
+            try:
+                info = TeamServerOperations(grpc_client).get_server_info()
+            except AttributeError:
+                return {"mcp_version": MCP_VERSION, "teamserver": None,
+                        "message": "Client protocol bindings do not expose GetServerInfo; update the bindings."}
+            except grpc.RpcError as error:
+                if error.code() != grpc.StatusCode.UNIMPLEMENTED:
+                    raise
+                return {"mcp_version": MCP_VERSION, "teamserver": None,
+                        "message": "TeamServer does not expose GetServerInfo; update the TeamServer."}
+            return {"mcp_version": MCP_VERSION, "teamserver": {
+                "version": str(info.version), "source_revision": str(info.source_revision),
+                "source_dirty": bool(info.source_dirty),
+            }}
+        return read(fetch)
 
     def discover_local(kind: str, clone_missing: bool, offset: int, limit: int) -> dict[str, Any]:
         _validate_page(offset, limit)
@@ -579,6 +615,28 @@ def build_server(client_factory: Callable[[], Any], *,
                 return {"ok": False, "message": "TeamServer rejected credential rotation."}
             return {"ok": True, "credential_id": selected_id,
                     "secret_fields": list(secret_fields)}
+        return read(submit)
+
+    @server.tool(annotations=COMMAND)
+    def delete_credential(credential_id: str) -> dict[str, Any]:
+        """Delete one Vault entry by its full credential ID; no secret values are returned."""
+        if not isinstance(credential_id, str) or not credential_id.strip():
+            raise ToolError("credential_id is required.")
+        selected_id = credential_id.strip()
+
+        def submit(grpc_client: Any) -> dict[str, Any]:
+            operations = TeamServerOperations(grpc_client)
+            detail = operations.get_credential(selected_id, reveal_secret=False)
+            if detail.status != TeamServerApi_pb2.OK:
+                return {"ok": False, "credential_id": selected_id,
+                        "message": "Credential was not found."}
+            if detail.summary.credential_id != selected_id:
+                raise ToolError("Use the full credential_id, not a prefix.")
+            ack = operations.delete_credential(selected_id)
+            return {"ok": ack.status == TeamServerApi_pb2.OK,
+                    "credential_id": selected_id,
+                    "message": str(ack.message) if ack.status == TeamServerApi_pb2.OK
+                    else "TeamServer rejected credential deletion."}
         return read(submit)
 
     @server.tool(annotations=READ_ONLY)

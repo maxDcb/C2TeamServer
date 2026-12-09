@@ -20,3 +20,5 @@ Date : 2026-12-09. Tests sur le TeamServer isolé de `build-codex-scratch/mcp-ca
 Le parcours SOCKS et les modules simples sont validés sur les deux plateformes concernées. L'usage opérationnel d'une référence Vault dans un module distant reste **non validé** ; les échecs ci-dessus doivent être reproduits et isolés avant de conclure à un défaut du MCP ou du TeamServer. Aucun réglage de la VM Kali n'a été changé pour ces tests.
 
 L'[investigation ultérieure](mcp-local-campaign-2026-12-09-remote-modules-investigation.md) a isolé l'incompatibilité du résultat `sshExec` livré en 0.19.0 et deux causes pour `winRm` : le jeton moyen de la beacon initiale, puis l'interprétation de la réponse de la DLL 0.19.0. Après correction côté serveur, `winRm --vault` a réussi sur une beacon élevée et renvoyé `whoami.exe` avec `[Code] 0`.
+
+Le [rejeu final après redémarrage normal](mcp-local-campaign-2026-12-09-phase4-closure.md) a validé `sshExec --vault` et `winRm --vault`, ainsi que la suppression des credentials temporaires par le nouveau `delete_credential` MCP.

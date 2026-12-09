@@ -11,7 +11,7 @@ import pytest
 from mcp import Client, StdioServerParameters
 
 from C2Client.grpcClient import GrpcClient, TeamServerApi_pb2 as pb
-from C2Client.mcp_server import build_server
+from C2Client.mcp_server import MCP_VERSION, build_server
 from C2Client.module_discovery import DiscoveryError, DiscoveryErrorKind, DiscoveryResult
 from C2Client.local_generation_service import GenerateDropperResult, GenerationError, GenerationErrorKind
 
@@ -96,8 +96,8 @@ async def test_mcp_read_only_tools_use_teamserver_and_bound_results():
         names = {tool.name for tool in tools.tools}
         assert names == {
             "list_listeners", "add_listener", "stop_listener", "list_sessions",
-            "list_credentials", "get_credential_metadata", "add_credential_from_file",
-            "rotate_credential_from_file", "list_artifacts", "list_commands",
+            "get_service_info", "list_credentials", "get_credential_metadata", "add_credential_from_file",
+            "rotate_credential_from_file", "delete_credential", "list_artifacts", "list_commands",
             "stop_session", "control_socks", "cancel_job", "upload_artifact", "download_artifact",
             "download_artifact_to_file",
             "install_tool", "delete_artifact",
@@ -111,14 +111,14 @@ async def test_mcp_read_only_tools_use_teamserver_and_bound_results():
                        "generate_local_dropper", "add_listener", "stop_listener", "stop_session",
                        "control_socks", "cancel_job", "upload_artifact", "download_artifact_to_file",
                        "install_tool", "delete_artifact", "add_credential_from_file",
-                       "rotate_credential_from_file"})
+                       "rotate_credential_from_file", "delete_credential"})
         assert all(tool.annotations and not tool.annotations.read_only_hint
                    for tool in tools.tools if tool.name in {
                        "host_artifact", "send_session_command", "sync_local_generators",
                        "generate_local_dropper", "add_listener", "stop_listener", "stop_session",
                        "control_socks", "cancel_job", "upload_artifact", "download_artifact_to_file",
                        "install_tool", "delete_artifact", "add_credential_from_file",
-                       "rotate_credential_from_file"})
+                       "rotate_credential_from_file", "delete_credential"})
         assert factory_calls == []  # Discovery works while TeamServer is unavailable.
 
         listeners = (await client.call_tool("list_listeners", {"limit": 1})).structured_content
@@ -205,6 +205,7 @@ async def test_mcp_credential_metadata_and_private_file_import(tmp_path):
             self.gets = []
             self.added = []
             self.updated = []
+            self.deleted = []
 
         def listCredentials(self, query):
             self.queries.append(query)
@@ -212,6 +213,8 @@ async def test_mcp_credential_metadata_and_private_file_import(tmp_path):
 
         def getCredential(self, credential_id, reveal_secret=False):
             self.gets.append((credential_id, reveal_secret))
+            if credential_id == "missing":
+                return pb.CredentialDetail(status=pb.KO, message="Credential not found.")
             return pb.CredentialDetail(status=pb.OK, summary=summary,
                                        secrets=[pb.CredentialSecret(name="password", value="never-return")])
 
@@ -222,6 +225,10 @@ async def test_mcp_credential_metadata_and_private_file_import(tmp_path):
         def updateCredential(self, request):
             self.updated.append(request)
             return pb.OperationAck(status=pb.OK)
+
+        def deleteCredential(self, credential_id):
+            self.deleted.append(credential_id)
+            return pb.OperationAck(status=pb.OK, message="Deleted.")
 
     secret_file = tmp_path / "private.json"
     secret_file.write_text('{"secrets":{"password":"Secret123!"}}', encoding="utf-8")
@@ -267,9 +274,53 @@ async def test_mcp_credential_metadata_and_private_file_import(tmp_path):
             "credential_id": "abcdef12", "source_file": str(secret_file),
         })).is_error
 
-        for result in (listed, metadata, added, rotated):
+        deleted = (await client.call_tool("delete_credential", {
+            "credential_id": summary.credential_id,
+        })).structured_content
+        assert deleted == {"ok": True, "credential_id": summary.credential_id,
+                           "message": "Deleted."}
+        assert fake.deleted == [summary.credential_id]
+        assert fake.gets[-1] == (summary.credential_id, False)
+        assert (await client.call_tool("delete_credential", {
+            "credential_id": "abcdef12",
+        })).is_error
+        assert (await client.call_tool("delete_credential", {
+            "credential_id": "  ",
+        })).is_error
+        missing = (await client.call_tool("delete_credential", {
+            "credential_id": "missing",
+        })).structured_content
+        assert missing == {"ok": False, "credential_id": "missing",
+                           "message": "Credential was not found."}
+        assert fake.deleted == [summary.credential_id]
+
+        for result in (listed, metadata, added, rotated, deleted):
             assert "Secret123!" not in str(result)
             assert "never-return" not in str(result)
+
+
+@pytest.mark.anyio
+async def test_mcp_service_info_identifies_loaded_mcp_and_teamserver():
+    class InfoClient:
+        def getServerInfo(self):
+            return pb.ServerInfoResponse(version="0.0.0", source_revision="a" * 40,
+                                         source_dirty=False)
+
+    async with Client(build_server(InfoClient), raise_exceptions=True) as client:
+        assert client.server_info.version == MCP_VERSION
+        result = (await client.call_tool("get_service_info", {})).structured_content
+    assert result == {"mcp_version": MCP_VERSION, "teamserver": {
+        "version": "0.0.0", "source_revision": "a" * 40, "source_dirty": False,
+    }}
+
+
+@pytest.mark.anyio
+async def test_mcp_service_info_reports_legacy_bindings_without_losing_mcp_version():
+    async with Client(build_server(object), raise_exceptions=True) as client:
+        result = (await client.call_tool("get_service_info", {})).structured_content
+    assert result["mcp_version"] == MCP_VERSION
+    assert result["teamserver"] is None
+    assert "bindings" in result["message"]
 
 
 @pytest.mark.anyio

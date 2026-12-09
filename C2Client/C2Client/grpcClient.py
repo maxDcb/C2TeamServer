@@ -431,6 +431,12 @@ class GrpcClient:
         return self._audited_rpc("DeleteCredential", lambda: self.stub.DeleteCredential(selector, metadata=self.metadata),
                                  {"credential_id": credential_id})
 
+    def getServerInfo(self) -> Any:
+        """Return the authenticated TeamServer build identity."""
+
+        return self._unary_rpc("GetServerInfo", lambda: self.stub.GetServerInfo(
+            TeamServerApi_pb2.Empty(), metadata=self.metadata))
+
     def listCommands(self, query: Optional[Any] = None) -> Iterable[Any]:
         """Return command specs exposed by the TeamServer catalog."""
 

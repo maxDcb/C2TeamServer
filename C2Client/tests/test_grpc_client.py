@@ -471,6 +471,8 @@ def test_grpc_client_credential_vault_rpcs(tmp_path, monkeypatch):
     stub.AddCredential.return_value = ack
     stub.UpdateCredential.return_value = ack
     stub.DeleteCredential.return_value = ack
+    stub.GetServerInfo.return_value = TeamServerApi_pb2.ServerInfoResponse(
+        version="0.0.0", source_revision="a" * 40)
     monkeypatch.setattr(TeamServerApi_pb2_grpc, "TeamServerApiStub", lambda channel: stub)
 
     client = GrpcClient("127.0.0.1", 50051, False, token="tok")
@@ -492,6 +494,9 @@ def test_grpc_client_credential_vault_rpcs(tmp_path, monkeypatch):
     assert client.deleteCredential("cred-1") is ack
     delete_selector = stub.DeleteCredential.call_args.args[0]
     assert delete_selector.credential_id == "cred-1"
+    assert client.getServerInfo().source_revision == "a" * 40
+    stub.GetServerInfo.assert_called_once()
+    assert isinstance(stub.GetServerInfo.call_args.args[0], TeamServerApi_pb2.Empty)
 
 
 def test_grpc_client_uses_env_certificate_and_grpc_options(tmp_path, monkeypatch):

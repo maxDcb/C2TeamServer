@@ -58,6 +58,7 @@ public:
     ~TeamServer();
 
     grpc::Status Authenticate(grpc::ServerContext* context, const teamserverapi::AuthRequest* request, teamserverapi::AuthResponse* response) override;
+    grpc::Status GetServerInfo(grpc::ServerContext* context, const teamserverapi::Empty* request, teamserverapi::ServerInfoResponse* response) override;
     grpc::Status ListListeners(grpc::ServerContext* context, const teamserverapi::Empty* empty, grpc::ServerWriter<teamserverapi::Listener>* writer) override;
     grpc::Status AddListener(grpc::ServerContext* context, const teamserverapi::Listener* listenerToCreate, teamserverapi::OperationAck* response) override;
     grpc::Status StopListener(grpc::ServerContext* context, const teamserverapi::ListenerSelector* listenerToStop, teamserverapi::OperationAck* response) override;

@@ -43,6 +43,9 @@ class TeamServerOperations:
     def __init__(self, grpc_client: Any):
         self.grpc_client = grpc_client
 
+    def get_server_info(self) -> Any:
+        return self.grpc_client.getServerInfo()
+
     def list_listeners(self) -> list[Any]:
         return list(self.grpc_client.listListeners())
 
