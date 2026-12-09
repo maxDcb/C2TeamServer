@@ -244,6 +244,64 @@ void testOutputLimitAndConcurrency()
     require(dispatches == 1, "Concurrent duplicate dispatched twice");
 }
 
+void testCancelQueuedSessionJob()
+{
+    TempDb temp;
+    auto repository = std::make_shared<SqliteJobRepository>(temp.path());
+    JobApplicationService application(repository, 65536, [](const JobExecution&) { return std::string{}; });
+    const auto submitted = application.submit("cancel-me", "session_command",
+        R"({"beacon_hash":"beacon","command":"pwd"})");
+    require(submitted.state == "queued", "Beacon-only job was not queued");
+    require(submitted.normalizedInput.find("\"listener_hash\":\"\"") != std::string::npos,
+        "Missing listener hint was not normalized");
+    const auto cancelled = application.cancel("cancel-me");
+    require(cancelled.state == "cancelled" && cancelled.errorCode == "cancelled_by_operator"
+        && cancelled.completedAt > 0, "Queued job cancellation was not durable");
+    expectError([&] { application.cancel("cancel-me"); }, JobErrorCode::invalid_transition);
+    JobEventFilter filter; filter.state = "cancelled";
+    require(application.events(0, filter, 10).size() == 1, "Cancellation event was not recorded");
+    require(repository->recoverInFlight() == 0, "Cancelled job was recovered as in-flight");
+}
+
+void testVersionThreeJobMigrationPreservesEvents()
+{
+    TempDb temp;
+    {
+        auto repository = std::make_shared<SqliteJobRepository>(temp.path());
+        JobApplicationService application(repository, 65536, [](const JobExecution&) { return std::string{}; });
+        require(application.submit("legacy-queued", "session_command",
+            R"({"beacon_hash":"beacon","listener_hash":"listener","command":"pwd"})").state == "queued",
+            "Legacy fixture was not queued");
+    }
+    sqlite3* db = nullptr;
+    require(sqlite3_open_v2(temp.path().c_str(), &db, SQLITE_OPEN_READWRITE, nullptr) == SQLITE_OK,
+        "Open version three SQLite failed");
+    char* error = nullptr;
+    const auto downgrade = sqlite3_exec(db,
+        "PRAGMA foreign_keys=OFF; BEGIN IMMEDIATE;"
+        "CREATE TABLE job_executions_old("
+        "job_id TEXT PRIMARY KEY, operation TEXT NOT NULL, normalized_input TEXT NOT NULL,"
+        "request_hash TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN "
+        "('accepted','queued','succeeded','failed','outcome_unknown')) ,"
+        "created_at INTEGER NOT NULL, queued_at INTEGER, completed_at INTEGER,"
+        "error_code TEXT, error_message TEXT, output_inline BLOB, output_size INTEGER NOT NULL DEFAULT 0,"
+        "operator_username TEXT NOT NULL DEFAULT '', origin TEXT NOT NULL DEFAULT '');"
+        "INSERT INTO job_executions_old SELECT * FROM job_executions;"
+        "DROP TABLE job_executions;"
+        "ALTER TABLE job_executions_old RENAME TO job_executions;"
+        "CREATE INDEX idx_job_executions_created ON job_executions(created_at,job_id);"
+        "DELETE FROM schema_migrations WHERE version=4; COMMIT;",
+        nullptr, nullptr, &error);
+    sqlite3_close_v2(db);
+    require(downgrade == SQLITE_OK, "Simulate version three schema failed");
+    auto repository = std::make_shared<SqliteJobRepository>(temp.path());
+    require(repository->get("legacy-queued").state == "queued", "Migration lost queued job");
+    require(repository->events(0, {}, 10).size() == 2, "Migration lost job events");
+    JobApplicationService application(repository, 65536, {});
+    require(application.cancel("legacy-queued").state == "cancelled",
+        "Migrated job could not be cancelled");
+}
+
 void testAtomicityAndStartupFailures()
 {
     TempDb temp;
@@ -275,7 +333,7 @@ void testAtomicityAndStartupFailures()
         SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr) == SQLITE_OK, "Open future SQLite failed");
     require(sqlite3_exec(futureDb,
         "CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);"
-        "INSERT INTO schema_migrations(version,applied_at) VALUES(4,1);",
+        "INSERT INTO schema_migrations(version,applied_at) VALUES(5,1);",
         nullptr, nullptr, &error) == SQLITE_OK, "Create future schema failed");
     sqlite3_close_v2(futureDb);
     expectError([&] { SqliteJobRepository invalid(future.string()); }, JobErrorCode::storage);
@@ -292,6 +350,8 @@ int main()
         testExistingJobDatabaseGainsSessionHistory();
         testTransitionsAndCursor();
         testOutputLimitAndConcurrency();
+        testCancelQueuedSessionJob();
+        testVersionThreeJobMigrationPreservesEvents();
         testAtomicityAndStartupFailures();
     }
     catch (const std::exception& error)

@@ -136,7 +136,7 @@ void addEvent(sqlite3* db, const std::string& jobId, const std::string& state)
 bool allowed(const std::string& from, const std::string& to)
 {
     if (from == "accepted") return to == "queued" || to == "failed" || to == "outcome_unknown";
-    if (from == "queued") return to == "succeeded" || to == "failed" || to == "outcome_unknown";
+    if (from == "queued") return to == "succeeded" || to == "failed" || to == "cancelled" || to == "outcome_unknown";
     if (from == "outcome_unknown") return to == "succeeded" || to == "failed";
     return false;
 }
@@ -179,12 +179,17 @@ SqliteJobRepository::SqliteJobRepository(const std::string& path)
         if (pragma("PRAGMA quick_check") != "ok")
             throw JobError(JobErrorCode::storage, "SQLite quick_check failed.");
 
+        // The v4 table rebuild temporarily replaces the referenced job table.
+        // Foreign keys are connection-local and are checked again after commit.
+        run(m_db, "PRAGMA foreign_keys=OFF");
         Transaction migration(m_db);
         run(m_db, "CREATE TABLE IF NOT EXISTS schema_migrations(version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL)");
-        Statement version(m_db, "SELECT COALESCE(MAX(version),0) FROM schema_migrations");
-        if (version.step() != SQLITE_ROW) fail(m_db, "Read schema version");
-        const auto currentVersion = sqlite3_column_int64(version.get(), 0);
-        if (currentVersion > 3)
+        const auto currentVersion = [this] {
+            Statement version(m_db, "SELECT COALESCE(MAX(version),0) FROM schema_migrations");
+            if (version.step() != SQLITE_ROW) fail(m_db, "Read schema version");
+            return sqlite3_column_int64(version.get(), 0);
+        }();
+        if (currentVersion > 4)
             throw JobError(JobErrorCode::storage, "Database schema is newer than this server.");
         if (currentVersion == 0)
         {
@@ -237,9 +242,36 @@ SqliteJobRepository::SqliteJobRepository(const std::string& path)
             record.integer(1, nowMillis());
             record.step();
         }
+        if (currentVersion < 4)
+        {
+            // SQLite cannot extend a CHECK constraint in place. Keep existing jobs
+            // and events while replacing only the job table inside this transaction.
+            run(m_db, "CREATE TABLE job_executions_new("
+                "job_id TEXT PRIMARY KEY, operation TEXT NOT NULL, normalized_input TEXT NOT NULL,"
+                "request_hash TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN "
+                "('accepted','queued','succeeded','failed','cancelled','outcome_unknown')),"
+                "created_at INTEGER NOT NULL, queued_at INTEGER, completed_at INTEGER,"
+                "error_code TEXT, error_message TEXT, output_inline BLOB, output_size INTEGER NOT NULL DEFAULT 0,"
+                "operator_username TEXT NOT NULL DEFAULT '', origin TEXT NOT NULL DEFAULT '')");
+            run(m_db, "INSERT INTO job_executions_new SELECT job_id,operation,normalized_input,"
+                "request_hash,state,created_at,queued_at,completed_at,error_code,error_message,"
+                "output_inline,output_size,operator_username,origin FROM job_executions");
+            run(m_db, "DROP TABLE job_executions");
+            run(m_db, "ALTER TABLE job_executions_new RENAME TO job_executions");
+            run(m_db, "CREATE INDEX idx_job_executions_created ON job_executions(created_at,job_id)");
+            Statement record(m_db, "INSERT INTO schema_migrations(version,applied_at) VALUES(4,?)");
+            record.integer(1, nowMillis());
+            record.step();
+        }
         migration.commit();
+        run(m_db, "PRAGMA foreign_keys=ON");
+        if (pragma("PRAGMA foreign_keys") != "1")
+            throw JobError(JobErrorCode::storage, "SQLite foreign keys were not restored after migration.");
         if (pragma("PRAGMA quick_check") != "ok")
             throw JobError(JobErrorCode::storage, "SQLite quick_check failed after migration.");
+        Statement foreignKeyCheck(m_db, "PRAGMA foreign_key_check");
+        if (foreignKeyCheck.step() == SQLITE_ROW)
+            throw JobError(JobErrorCode::storage, "SQLite foreign keys failed after migration.");
     }
     catch (...)
     {
@@ -362,7 +394,7 @@ JobExecution SqliteJobRepository::transition(const std::string& jobId, const std
         throw JobError(JobErrorCode::invalid_transition, "Illegal job state transition.");
     std::lock_guard<std::mutex> lock(m_mutex);
     Transaction transaction(m_db);
-    Statement update(m_db, "UPDATE job_executions SET state=?,queued_at=CASE WHEN ?='queued' THEN ? ELSE queued_at END,completed_at=CASE WHEN ? IN ('succeeded','failed','outcome_unknown') THEN ? ELSE completed_at END,error_code=?,error_message=?,output_inline=?,output_size=? WHERE job_id=? AND state=?");
+    Statement update(m_db, "UPDATE job_executions SET state=?,queued_at=CASE WHEN ?='queued' THEN ? ELSE queued_at END,completed_at=CASE WHEN ? IN ('succeeded','failed','cancelled','outcome_unknown') THEN ? ELSE completed_at END,error_code=?,error_message=?,output_inline=?,output_size=? WHERE job_id=? AND state=?");
     update.text(1, toState);
     update.text(2, toState);
     update.integer(3, nowMillis());

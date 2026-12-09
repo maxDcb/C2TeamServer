@@ -48,6 +48,7 @@ public:
     grpc::Status stopSession(const teamserverapi::SessionSelector& sessionToStop, teamserverapi::OperationAck* response);
     grpc::Status streamModulesForSession(const teamserverapi::SessionSelector& targetSession, const ModuleEmitter& emit) const;
     grpc::Status sendSessionCommand(const teamserverapi::SessionCommandRequest& command, teamserverapi::CommandAck* response);
+    bool cancelQueuedCommand(const std::string& commandId, const std::string& beaconHash);
 
     int handleCmdResponse();
     bool isListenerAlive(const std::string& listenerHash) const;
@@ -73,6 +74,7 @@ private:
     std::shared_ptr<TeamServerFileArtifactService> m_fileArtifactService;
     PrepMsgCallback m_prepMsg;
     std::function<void(const teamserverapi::CommandResult&)> m_jobResultHandler;
+    mutable std::mutex m_commandQueueMutex;
     mutable std::mutex m_sentCommandsMutex;
     mutable std::mutex m_pendingChildStopsMutex;
     std::unordered_map<std::string, std::chrono::steady_clock::time_point> m_pendingChildStops;

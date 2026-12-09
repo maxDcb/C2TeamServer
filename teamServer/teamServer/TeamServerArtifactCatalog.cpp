@@ -336,8 +336,11 @@ void collectDirectoryArtifacts(
             artifact.size = 0;
         }
 
+        // Uploaded files were historically indexed with source=release. Keep
+        // their IDs stable while showing the correct operator provenance.
+        const std::string identitySource = category == "upload" ? ReleaseSource : artifact.source;
         artifact.artifactId = sha256String(
-            artifact.source + "\n"
+            identitySource + "\n"
             + artifact.category + "\n"
             + artifact.target + "\n"
             + artifact.platform + "\n"
@@ -444,10 +447,11 @@ void collectPlatformArchArtifacts(
     const std::string& scope,
     const std::string& target,
     const std::string& runtime,
-    std::vector<TeamServerArtifactRecord>& artifacts)
+    std::vector<TeamServerArtifactRecord>& artifacts,
+    const std::string& source = ReleaseSource)
 {
     for (const std::string& arch : supportedArchs)
-        collectDirectoryArtifacts(root / arch, category, scope, target, platform, arch, runtime, artifacts);
+        collectDirectoryArtifacts(root / arch, category, scope, target, platform, arch, runtime, artifacts, source);
 }
 
 void collectToolsArtifacts(
@@ -476,9 +480,9 @@ void collectUploadedArtifacts(
     const std::vector<std::string>& supportedLinuxArchs,
     std::vector<TeamServerArtifactRecord>& artifacts)
 {
-    collectDirectoryArtifacts(root / "Any" / "any", "upload", "operator", "beacon", "any", "any", "file", artifacts);
-    collectPlatformArchArtifacts(root / "Windows", supportedWindowsArchs, "windows", "upload", "operator", "beacon", "file", artifacts);
-    collectPlatformArchArtifacts(root / "Linux", supportedLinuxArchs, "linux", "upload", "operator", "beacon", "file", artifacts);
+    collectDirectoryArtifacts(root / "Any" / "any", "upload", "operator", "beacon", "any", "any", "file", artifacts, "operator");
+    collectPlatformArchArtifacts(root / "Windows", supportedWindowsArchs, "windows", "upload", "operator", "beacon", "file", artifacts, "operator");
+    collectPlatformArchArtifacts(root / "Linux", supportedLinuxArchs, "linux", "upload", "operator", "beacon", "file", artifacts, "operator");
 }
 
 bool sortArtifacts(const TeamServerArtifactRecord& left, const TeamServerArtifactRecord& right)

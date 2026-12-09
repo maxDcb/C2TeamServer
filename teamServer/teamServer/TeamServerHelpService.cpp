@@ -149,19 +149,18 @@ std::string TeamServerHelpService::sessionPlatform(const std::string& beaconHash
     }
     for (const std::shared_ptr<Listener>& listener : listeners)
     {
-        if (!listener->isSessionExist(beaconHash, listenerHash))
-            continue;
-
-        std::shared_ptr<Session> session = listener->getSessionPtr(beaconHash, listenerHash);
-        if (!session)
+        for (const auto& session : listener->getSessionsSnapshot())
+        {
+            if (!session || session->getBeaconHash() != beaconHash
+                || (!listenerHash.empty() && session->getListenerHash() != listenerHash))
+                continue;
+            const std::string os = toLower(session->getOs());
+            if (os.find("windows") != std::string::npos || os.rfind("win", 0) == 0)
+                return "windows";
+            if (os.find("linux") != std::string::npos)
+                return "linux";
             return "";
-
-        const std::string os = toLower(session->getOs());
-        if (os.find("windows") != std::string::npos || os.rfind("win", 0) == 0)
-            return "windows";
-        if (os.find("linux") != std::string::npos)
-            return "linux";
-        return "";
+        }
     }
 
     return "";

@@ -28,18 +28,19 @@ def guide() -> dict[str, Any]:
     return {
         "purpose": "Inspect a session, discover the exact command, run it and verify its job output.",
         "steps": [
-            "sessions: select beacon_hash and listener_hash; inspect proof_age_seconds and liveness.",
+            "sessions: select beacon_hash; use listener_hash as a route hint when needed; inspect proof_age_seconds and liveness.",
             "help COMMAND: read usage, examples and compatible artifact filters.",
-            "run --beacon-hash HASH --listener-hash HASH --command 'COMMAND': submit and follow the job.",
+            "run --beacon-hash HASH --command 'COMMAND': submit and follow the job; --listener-hash is optional.",
             "For a module command, add --ensure-module to load the compatible module first.",
-            "A queued job is not a result. The command succeeds only after get_job reports succeeded.",
+            "After a TeamServer restart, an exact 'Module already loaded' reply reconciles the module inventory.",
+            "A queued job is not a result. Use cancel_job only while its task remains in the TeamServer queue.",
             "suspected_lost means the proof of life is late; it does not prove that the beacon stopped.",
             "Use --text-encoding cp1252 when Windows command output is not valid UTF-8.",
         ],
         "examples": [
             "mcp_operator.py sessions",
             "mcp_operator.py help whoami",
-            "mcp_operator.py run --beacon-hash HASH --listener-hash HASH --command whoami --ensure-module --text-encoding cp1252",
+            "mcp_operator.py run --beacon-hash HASH --command whoami --ensure-module --text-encoding cp1252",
         ],
         "environment": ["C2_IP", "C2_PORT", "C2_CERT_PATH", "C2_USERNAME", "C2_PASSWORD",
                         "C2_PROTOCOL_PYTHON_ROOT"],
@@ -134,11 +135,12 @@ async def operate(session: ClientSession, args: argparse.Namespace) -> dict[str,
     canonical_command = specification["name"] + command_text[len(command_name):]
     sessions = await inventory(session, "list_sessions", "sessions",
                                {"stale_after_seconds": args.stale_after_seconds})
-    target = next((item for item in sessions
-                   if item["beacon_hash"] == args.beacon_hash and
-                   item["listener_hash"] == args.listener_hash), None)
+    candidates = [item for item in sessions if item["beacon_hash"] == args.beacon_hash]
+    target = next((item for item in candidates if item["listener_hash"] == args.listener_hash), None)
+    if target is None and len(candidates) == 1:
+        target = candidates[0]
     if target is None:
-        raise WorkflowError("Session route not found in the active TeamServer inventory.")
+        raise WorkflowError("Beacon is absent or has multiple routes; refresh sessions and supply --listener-hash.")
     if target["liveness"] != "responsive" and not args.allow_unconfirmed:
         raise WorkflowError(f"Session liveness is {target['liveness']}; refresh or use --allow-unconfirmed after checking the route.")
     if specification["requires_session"] is False:
@@ -147,8 +149,11 @@ async def operate(session: ClientSession, args: argparse.Namespace) -> dict[str,
     if specification["platforms"] and platform not in specification["platforms"] and "any" not in specification["platforms"]:
         raise WorkflowError(f"Command {command_name} is unavailable on {platform}.")
 
-    route = {"beacon_hash": args.beacon_hash, "listener_hash": args.listener_hash}
+    route = {"beacon_hash": args.beacon_hash}
+    if args.listener_hash:
+        route["listener_hash"] = args.listener_hash
     loaded: dict[str, Any] | None = None
+    module_state_reconciled = False
     if args.ensure_module and specification["kind"] == "module":
         modules = await inventory(session, "list_modules", "modules", route)
         if not any(item["name"].casefold() == specification["name"].casefold() and item["state"] == "loaded"
@@ -158,8 +163,10 @@ async def operate(session: ClientSession, args: argparse.Namespace) -> dict[str,
             })
             loaded = await wait_job(session, submission["job_id"], args.timeout,
                                     args.text_encoding, args.include_base64)
-            if loaded["job"]["state"] != "succeeded":
+            if loaded["job"]["state"] != "succeeded" and "module already loaded" not in (
+                    loaded.get("output_text", "").casefold()):
                 return {"ok": False, "stage": "load_module", "module_job": loaded}
+            module_state_reconciled = loaded["job"]["state"] != "succeeded"
 
     request = {**route, "command": canonical_command}
     if args.job_id:
@@ -172,6 +179,7 @@ async def operate(session: ClientSession, args: argparse.Namespace) -> dict[str,
         "session": target,
         "command": canonical_command,
         "module_job": loaded,
+        "module_state_reconciled": module_state_reconciled,
         **completed,
     }
 
@@ -202,7 +210,7 @@ def main() -> int:
     help_parser.add_argument("command")
     command = subcommands.add_parser("run", help="Run a beacon command and wait for its durable job.")
     command.add_argument("--beacon-hash", required=True)
-    command.add_argument("--listener-hash", required=True)
+    command.add_argument("--listener-hash", default="", help="Optional listener route hint.")
     command.add_argument("--command", required=True)
     command.add_argument("--ensure-module", action="store_true")
     command.add_argument("--allow-unconfirmed", action="store_true")

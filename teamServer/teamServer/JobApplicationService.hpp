@@ -20,6 +20,7 @@ public:
     JobExecution submit(const std::string& jobId, const std::string& operation, const std::string& input,
         const std::string& operatorUsername = {}, const std::string& origin = {});
     JobExecution get(const std::string& jobId) const;
+    JobExecution cancel(const std::string& jobId);
     JobOutputChunk outputChunk(const std::string& jobId, std::size_t offset, std::size_t maxBytes) const;
     std::size_t outputPreviewBytes() const { return m_maxOutputBytes; }
     JobListPage list(std::int64_t afterCreatedAt, const std::string& afterJobId, std::size_t limit) const;

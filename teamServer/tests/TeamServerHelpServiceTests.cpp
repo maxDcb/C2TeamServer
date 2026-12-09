@@ -236,6 +236,11 @@ void testGeneralHelpUsesSessionPlatform()
     assert(response.help().find("- Module Commands:") != std::string::npos);
     assert(response.help().find("winmod") != std::string::npos);
     assert(response.help().find("linmod") == std::string::npos);
+
+    command.mutable_session()->clear_listener_hash();
+    teamserverapi::CommandHelpResponse beaconOnly;
+    assert(service.getHelp(command, &beaconOnly).ok());
+    assert(beaconOnly.help().find("Available commands for windows:") != std::string::npos);
 }
 
 void testSpecificHelpUsesCommandSpec()

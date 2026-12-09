@@ -188,12 +188,14 @@ void testCatalogIndexesReleaseRoots()
     const TeamServerArtifactRecord* upload = findArtifact(artifacts, "operator-note.txt", "upload", "any", "any");
     assert(upload != nullptr);
     assert(upload->scope == "operator");
+    assert(upload->source == "operator");
     assert(upload->target == "beacon");
     assert(upload->runtime == "file");
 
     const TeamServerArtifactRecord* uploadScript = findArtifact(artifacts, "testScript.sh", "upload", "linux", "x64");
     assert(uploadScript != nullptr);
     assert(uploadScript->format == "sh");
+    assert(uploadScript->source == "operator");
     assert(uploadScript->runtime == "shell");
 
     const TeamServerArtifactRecord* hosted = findArtifact(artifacts, "payload.bin", "hosted", "any", "any");

@@ -30,6 +30,7 @@ service TeamServerApi
   rpc GetCommandHelp(CommandHelpRequest) returns (CommandHelpResponse) {}
   rpc SubmitJob(SubmitJobRequest) returns (JobExecutionRecord) {}
   rpc GetJobExecution(GetJobExecutionRequest) returns (JobExecutionRecord) {}
+  rpc CancelJobExecution(GetJobExecutionRequest) returns (JobExecutionRecord) {}
   rpc GetJobOutputChunk(GetJobOutputChunkRequest) returns (GetJobOutputChunkResponse) {}
   rpc ListJobExecutions(ListJobExecutionsRequest) returns (ListJobExecutionsResponse) {}
   rpc SubscribeJobEvents(SubscribeJobEventsRequest) returns (stream JobEventRecord) {}

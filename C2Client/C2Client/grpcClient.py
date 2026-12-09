@@ -484,11 +484,12 @@ class GrpcClient:
         for event in self.subscribeJobEvents(after_event_id=cursor, follow=False):
             if event.event_id <= cursor:
                 continue
-            if event.event_type in {"succeeded", "failed", "outcome_unknown"}:
+            if event.event_type in {"succeeded", "failed", "cancelled", "outcome_unknown"}:
                 job = self.getJobExecution(event.job_id)
                 if job.operation == "session_command":
                     job_input = json.loads(job.normalized_input)
-                    if (job_input["listener_hash"], job_input["beacon_hash"]) == key:
+                    if job_input["beacon_hash"] == key[1] and (
+                            not job_input.get("listener_hash") or job_input["listener_hash"] == key[0]):
                         event_state = event.event_type
                         yield TeamServerApi_pb2.CommandResult(
                             status=TeamServerApi_pb2.OK if event_state == "succeeded" else TeamServerApi_pb2.KO,
@@ -532,6 +533,13 @@ class GrpcClient:
         request = TeamServerApi_pb2.GetJobExecutionRequest(job_id=job_id)
         return self._unary_rpc("GetJobExecution", lambda: self.stub.GetJobExecution(
             request, metadata=self.metadata, timeout=env_int("C2_GRPC_JOB_TIMEOUT_SEC", 10, minimum=1)))
+
+    def cancelJobExecutionRecord(self, job_id: str) -> Any:
+        """Cancel a job only while its task remains in the TeamServer queue."""
+        request = TeamServerApi_pb2.GetJobExecutionRequest(job_id=job_id)
+        return self._audited_rpc("CancelJobExecution", lambda: self.stub.CancelJobExecution(
+            request, metadata=self.metadata, timeout=env_int("C2_GRPC_JOB_TIMEOUT_SEC", 10, minimum=1)),
+            {"job_id": job_id})
 
     def _complete_job_output(self, job: Any) -> Any:
         if not hasattr(job, "output_size"):

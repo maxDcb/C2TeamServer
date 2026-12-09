@@ -378,18 +378,20 @@ def build_server(client_factory: Callable[[], Any], *,
         return read(submit)
 
     @server.tool(annotations=COMMAND)
-    def send_session_command(beacon_hash: str, listener_hash: str, command: str,
+    def send_session_command(beacon_hash: str, command: str, listener_hash: str = "",
                              job_id: str = "") -> dict[str, str]:
-        """Submit a session command, then follow its job. For supported credential commands, use --vault cred:<full_id> instead of a literal password."""
-        if not beacon_hash.strip() or not listener_hash.strip() or not command.strip() \
+        """Submit a beacon command. beacon_hash selects the beacon; listener_hash is an optional route hint. Follow the job and interpret its output. Use --vault cred:<full_id> for supported credential commands."""
+        if not beacon_hash.strip() or not command.strip() \
                 or (job_id and not job_id.strip()):
-            raise ToolError("beacon_hash, listener_hash and command are required; job_id cannot be blank.")
+            raise ToolError("beacon_hash and command are required; job_id cannot be blank.")
 
         def submit(grpc_client: Any) -> dict[str, str]:
             outcome = TeamServerOperations(grpc_client).send_session_command(
-                beacon_hash, listener_hash, command, job_id=job_id or None, origin="mcp",
+                beacon_hash.strip(), listener_hash.strip(), command,
+                job_id=job_id or None, origin="mcp",
             )
-            return {"job_id": outcome.job_id, "state": outcome.state}
+            return {"job_id": outcome.job_id, "state": outcome.state,
+                    "listener_hash_hint": listener_hash.strip()}
         return read(submit)
 
     @server.tool(annotations=COMMAND)
@@ -471,11 +473,11 @@ def build_server(client_factory: Callable[[], Any], *,
         return read(fetch)
 
     @server.tool(annotations=COMMAND)
-    def stop_session(beacon_hash: str, listener_hash: str) -> dict[str, Any]:
-        """Request a stop for one beacon and listener route; return the resolved route."""
-        if any(not isinstance(value, str) or not value.strip() for value in (
-                beacon_hash, listener_hash)):
-            raise ToolError("beacon_hash and listener_hash are required.")
+    def stop_session(beacon_hash: str, listener_hash: str = "") -> dict[str, Any]:
+        """Request a beacon stop; listener_hash optionally prefers a route. Return the resolved route."""
+        if not isinstance(beacon_hash, str) or not beacon_hash.strip() \
+                or not isinstance(listener_hash, str):
+            raise ToolError("beacon_hash is required; listener_hash must be a string.")
         selector = TeamServerApi_pb2.SessionSelector(
             beacon_hash=beacon_hash.strip(), listener_hash=listener_hash.strip(),
         )
@@ -795,8 +797,8 @@ def build_server(client_factory: Callable[[], Any], *,
         """Get usage and examples by command name, e.g. loadModule. Use 'help' for the full catalog."""
         if not isinstance(command, str) or not command.strip() \
                 or any(not isinstance(value, str) for value in (beacon_hash, listener_hash)) \
-                or bool(beacon_hash.strip()) != bool(listener_hash.strip()):
-            raise ToolError("A command name and either both session hashes or neither are required.")
+                or (listener_hash.strip() and not beacon_hash.strip()):
+            raise ToolError("A command name is required; listener_hash needs beacon_hash.")
         name = command.strip()
         if name.startswith("help "):
             name = name[5:].strip()
@@ -818,11 +820,11 @@ def build_server(client_factory: Callable[[], Any], *,
         return read(fetch)
 
     @server.tool(annotations=READ_ONLY)
-    def list_modules(beacon_hash: str, listener_hash: str, offset: int = 0,
+    def list_modules(beacon_hash: str, listener_hash: str = "", offset: int = 0,
                      limit: int = 50) -> dict[str, Any]:
-        """List modules loaded for one session."""
-        if not beacon_hash or not listener_hash:
-            raise ToolError("Both session hashes are required.")
+        """List modules for a beacon, optionally filtering to one listener route."""
+        if not beacon_hash:
+            raise ToolError("beacon_hash is required.")
         _validate_page(offset, limit)
 
         def fetch(grpc_client: Any) -> dict[str, Any]:
@@ -831,6 +833,8 @@ def build_server(client_factory: Callable[[], Any], *,
             )
             modules = list(grpc_client.listModules(session))
             records = [{
+                "beacon_hash": str(item.session.beacon_hash),
+                "listener_hash": str(item.session.listener_hash),
                 "name": str(item.name),
                 "state": str(item.state),
                 "command_id": str(item.command_id),
@@ -858,7 +862,7 @@ def build_server(client_factory: Callable[[], Any], *,
 
     @server.tool(annotations=READ_ONLY)
     def get_job(job_id: str, stale_after_seconds: int = 30) -> dict[str, Any]:
-        """Read a job; queued session commands show when a missing beacon makes a reply unlikely. succeeded means a response arrived, not that its output reports success."""
+        """Read a job; queued session commands show when a missing beacon makes a reply unlikely. A queued task can be cancelled only before delivery. succeeded means a response arrived, not that its output reports success."""
         if not isinstance(job_id, str) or not job_id.strip() \
                 or isinstance(stale_after_seconds, bool) or not isinstance(stale_after_seconds, int) \
                 or not 1 <= stale_after_seconds <= 86400:
@@ -872,17 +876,20 @@ def build_server(client_factory: Callable[[], Any], *,
             try:
                 route = json.loads(job.normalized_input)
                 beacon_hash = route["beacon_hash"]
-                listener_hash = route["listener_hash"]
+                listener_hash = route.get("listener_hash", "")
             except (ValueError, KeyError, TypeError):
                 result["response_outlook"] = "unknown"
                 return result
-            session = next((item for item in TeamServerOperations(grpc_client).list_sessions()
-                            if item.beacon_hash == beacon_hash
-                            and item.listener_hash == listener_hash), None)
+            candidates = [item for item in TeamServerOperations(grpc_client).list_sessions()
+                          if item.beacon_hash == beacon_hash]
+            session = next((item for item in candidates if item.listener_hash == listener_hash), None)
+            if session is None and len(candidates) == 1:
+                session = candidates[0]
             if session is None:
-                result["response_outlook"] = "route_missing"
+                result["response_outlook"] = "route_ambiguous" if candidates else "route_missing"
                 return result
             health = _session_record(session, stale_after_seconds)
+            result["listener_hash_observed"] = str(session.listener_hash)
             result["route_liveness"] = health["liveness"]
             result["proof_age_seconds"] = health["proof_age_seconds"]
             if health["liveness"] in {"suspected_lost", "stopped", "archived"}:
@@ -893,6 +900,14 @@ def build_server(client_factory: Callable[[], Any], *,
                 result["response_outlook"] = "unknown"
             return result
         return read(fetch)
+
+    @server.tool(annotations=COMMAND)
+    def cancel_job(job_id: str) -> dict[str, Any]:
+        """Cancel a session job only if its task is still queued on the TeamServer. If already delivered, the server refuses because execution may have started."""
+        if not isinstance(job_id, str) or not job_id.strip():
+            raise ToolError("job_id is required.")
+        return read(lambda grpc_client: _job_record(
+            grpc_client.cancelJobExecutionRecord(job_id.strip())))
 
     @server.tool(annotations=READ_ONLY)
     def read_job_output(job_id: str, offset: int = 0, max_bytes: int = 4096,

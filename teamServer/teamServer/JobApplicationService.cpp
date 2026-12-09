@@ -77,16 +77,15 @@ std::string normalize(const std::string& operation, const std::string& input)
         throw JobError(JobErrorCode::invalid_argument, "Unknown job operation.");
     if (!value.is_object() || !value.contains("command") || !value["command"].is_string()
         || !value.contains("beacon_hash") || !value["beacon_hash"].is_string()
-        || !value.contains("listener_hash") || !value["listener_hash"].is_string()
+        || (value.contains("listener_hash") && !value["listener_hash"].is_string())
         || value["command"].get<std::string>().empty()
-        || value["beacon_hash"].get<std::string>().empty()
-        || value["listener_hash"].get<std::string>().empty())
-        throw JobError(JobErrorCode::invalid_argument, "session_command needs command, beacon_hash and listener_hash.");
+        || value["beacon_hash"].get<std::string>().empty())
+        throw JobError(JobErrorCode::invalid_argument, "session_command needs command and beacon_hash.");
     // Only the fields used by dispatch are retained, so unknown fields cannot change the hash silently.
     return nlohmann::json{
         {"beacon_hash", value["beacon_hash"]},
         {"command", value["command"]},
-        {"listener_hash", value["listener_hash"]}}.dump();
+        {"listener_hash", value.value("listener_hash", std::string{})}}.dump();
 }
 } // namespace
 
@@ -166,6 +165,14 @@ JobExecution JobApplicationService::get(const std::string& jobId) const
     return m_repository->get(jobId);
 }
 
+JobExecution JobApplicationService::cancel(const std::string& jobId)
+{
+    JobExecution execution = m_repository->transition(jobId, "queued", "cancelled",
+        "cancelled_by_operator", "The queued task was removed before delivery.", {});
+    notifyCommitted();
+    return execution;
+}
+
 JobOutputChunk JobApplicationService::outputChunk(const std::string& jobId,
     std::size_t offset, std::size_t maxBytes) const
 {
@@ -185,7 +192,8 @@ std::vector<JobEvent> JobApplicationService::events(std::int64_t afterEventId,
     if (afterEventId < 0 || limit == 0 || limit > 500)
         throw JobError(JobErrorCode::invalid_argument, "Invalid event cursor or page size.");
     if (!filter.state.empty() && filter.state != "accepted" && filter.state != "queued"
-        && filter.state != "succeeded" && filter.state != "failed" && filter.state != "outcome_unknown")
+        && filter.state != "succeeded" && filter.state != "failed" && filter.state != "cancelled"
+        && filter.state != "outcome_unknown")
         throw JobError(JobErrorCode::invalid_argument, "Unknown state filter.");
     return m_repository->events(afterEventId, filter, limit);
 }

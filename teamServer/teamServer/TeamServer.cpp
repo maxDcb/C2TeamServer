@@ -210,7 +210,7 @@ TeamServer::TeamServer(const nlohmann::json& config)
             command.set_command_id(job.jobId);
             command.set_command(input.at("command").get<std::string>());
             command.mutable_session()->set_beacon_hash(input.at("beacon_hash").get<std::string>());
-            command.mutable_session()->set_listener_hash(input.at("listener_hash").get<std::string>());
+            command.mutable_session()->set_listener_hash(input.value("listener_hash", std::string{}));
             teamserverapi::CommandAck ack;
             const auto status = m_listenerSessionService->sendSessionCommand(command, &ack);
             if (!status.ok()) return status.error_message();
@@ -679,6 +679,44 @@ grpc::Status TeamServer::GetJobExecution(grpc::ServerContext* context, const tea
     try { copyJob(m_jobApplication->get(request->job_id()), response, m_jobApplication->outputPreviewBytes()); }
     catch (const JobError& error) { return jobStatus(error); }
     return grpc::Status::OK;
+}
+
+grpc::Status TeamServer::CancelJobExecution(grpc::ServerContext* context,
+    const teamserverapi::GetJobExecutionRequest* request, teamserverapi::JobExecutionRecord* response)
+{
+    std::string actor;
+    const auto authStatus = m_authManager->ensureAuthenticated(context->client_metadata(), &actor);
+    if (!authStatus.ok())
+        return authStatus;
+    const json details = {{"job_id", request->job_id()}};
+    writeAudit(context, actor, "CancelJobExecution", "requested", details);
+    try
+    {
+        const JobExecution job = m_jobApplication->get(request->job_id());
+        if (job.state == "cancelled")
+        {
+            copyJob(job, response, m_jobApplication->outputPreviewBytes());
+            writeAudit(context, actor, "CancelJobExecution", "accepted", details);
+            return grpc::Status::OK;
+        }
+        if (job.state != "queued" || job.operation != "session_command")
+            throw JobError(JobErrorCode::invalid_transition,
+                "Only a session command still queued on the TeamServer can be cancelled.");
+        const json input = json::parse(job.normalizedInput);
+        if (!m_listenerSessionService->cancelQueuedCommand(
+                job.jobId, input.at("beacon_hash").get<std::string>()))
+            throw JobError(JobErrorCode::invalid_transition,
+                "Task is no longer in the TeamServer queue; delivery or execution may have started.");
+        copyJob(m_jobApplication->cancel(job.jobId), response, m_jobApplication->outputPreviewBytes());
+        writeAudit(context, actor, "CancelJobExecution", "accepted", details);
+        return grpc::Status::OK;
+    }
+    catch (const JobError& error)
+    {
+        writeAudit(context, actor, "CancelJobExecution", "rejected",
+            {{"job_id", request->job_id()}, {"reason", error.what()}});
+        return jobStatus(error);
+    }
 }
 
 grpc::Status TeamServer::GetJobOutputChunk(grpc::ServerContext* context,

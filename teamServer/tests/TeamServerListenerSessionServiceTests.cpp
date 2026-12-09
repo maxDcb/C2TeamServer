@@ -161,6 +161,7 @@ void testCollectListenersAndSessions()
     assert(streamedSessions.size() == 1);
     assert(streamedSessions[0].beacon_hash() == "ABCDEFGH12345678ABCDEFGH12345678");
     assert(streamedSessions[0].state() == teamserverapi::SESSION_STATE_RUNNING);
+    assert(streamedSessions[0].last_seen_at_ms() > 0);
 
     primaryListener->fail();
     streamedListeners.clear();
@@ -707,6 +708,30 @@ void testModuleTrackingBlocksDuplicateLoadsAndListsLoadedModules()
                })
                .ok());
     assert(modules.empty());
+
+    // A server restart can lose its in-memory module inventory while the beacon
+    // keeps the module loaded. Its explicit already-loaded response repairs it.
+    loadCommand.set_command_id("load-0002");
+    teamserverapi::CommandAck recoveredLoadResponse;
+    assert(service.sendSessionCommand(loadCommand, &recoveredLoadResponse).ok());
+    assert(recoveredLoadResponse.status() == teamserverapi::OK);
+    C2Message alreadyLoadedResult;
+    alreadyLoadedResult.set_instruction(LoadC2ModuleCmd);
+    alreadyLoadedResult.set_uuid("load-0002");
+    alreadyLoadedResult.set_errorCode(ERROR_MODULE_ALREADY_LOADED);
+    assert(primaryListener->addTaskResult(alreadyLoadedResult, "ABCDEFGH12345678ABCDEFGH12345678"));
+    service.handleCmdResponse();
+    modules.clear();
+    assert(service.streamModulesForSession(
+               sessionSelector,
+               [&](const teamserverapi::LoadedModule& module)
+               {
+                   modules.push_back(module);
+                   return true;
+               })
+               .ok());
+    assert(modules.size() == 1 && modules[0].state() == "loaded");
+    assert(!cmdResponses.empty() && cmdResponses.back().status() == teamserverapi::KO);
 }
 
 void testPendingGeneratedArtifactChunksDoNotEmitIntermediateResponses()
@@ -1044,6 +1069,52 @@ void testStaleListenerRouteUsesUniqueActiveSession()
         && stoppingSessions[0].killed(), "Confirmed stop was not visible");
 }
 
+void testBeaconPrimaryRouteAndQueuedCancellation()
+{
+    const std::string beaconHash(SizeBeaconHash, 'Q');
+    auto listener = std::make_shared<TestListener>("127.0.0.1", "8443", ListenerHttpsType, "current-listener");
+    listener->addSession("current-listener", beaconHash, "host", "user", "x64", "user", "Linux");
+    nlohmann::json config = {{"LogLevel", "off"}};
+    std::vector<std::shared_ptr<Listener>> listeners{listener};
+    std::vector<std::unique_ptr<ModuleCmd>> modules;
+    CommonCommands commonCommands;
+    std::vector<BeaconCommandContext> sentCommands;
+    TeamServerListenerSessionService service(makeLogger(), config, listeners, modules, commonCommands,
+        sentCommands, nullptr,
+        [](const std::string&, C2Message& message, bool, const std::string&)
+        {
+            message.set_instruction("instruction");
+            return 0;
+        });
+
+    teamserverapi::SessionCommandRequest command;
+    command.mutable_session()->set_beacon_hash(beaconHash);
+    command.set_command("pwd");
+    command.set_command_id("queued-command");
+    teamserverapi::CommandAck ack;
+    if (!service.sendSessionCommand(command, &ack).ok() || ack.status() != teamserverapi::OK
+        || sentCommands.size() != 1 || sentCommands[0].listenerHash != "current-listener")
+        throw std::runtime_error("Beacon-only command did not resolve its unique route");
+    if (!service.cancelQueuedCommand("queued-command", beaconHash)
+        || !listener->getTask(beaconHash, "current-listener").instruction().empty()
+        || !sentCommands.empty())
+        throw std::runtime_error("Queued command was not cancelled before delivery");
+
+    command.set_command_id("delivered-command");
+    teamserverapi::CommandAck delivered;
+    if (!service.sendSessionCommand(command, &delivered).ok() || delivered.status() != teamserverapi::OK
+        || listener->getTask(beaconHash, "current-listener").uuid() != "delivered-command"
+        || service.cancelQueuedCommand("delivered-command", beaconHash))
+        throw std::runtime_error("Cancellation claimed a task already delivered to a beacon");
+
+    teamserverapi::SessionSelector selector;
+    selector.set_beacon_hash(beaconHash);
+    teamserverapi::OperationAck stopped;
+    if (!service.stopSession(selector, &stopped).ok() || stopped.status() != teamserverapi::OK
+        || stopped.session_listener_hash() != "current-listener")
+        throw std::runtime_error("Beacon-only stop did not expose its resolved route");
+}
+
 void testStaleListenerRouteDoesNotGuessBetweenActivePaths()
 {
     const auto requireRoute = [](bool condition, const char* message)
@@ -1080,6 +1151,13 @@ void testStaleListenerRouteDoesNotGuessBetweenActivePaths()
     requireRoute(response.message().find("Multiple active routes") != std::string::npos,
         "Ambiguous route did not explain the conflict");
     requireRoute(sentCommands.empty(), "Ambiguous route queued a command");
+
+    command.mutable_session()->clear_listener_hash();
+    teamserverapi::CommandAck noHint;
+    requireRoute(service.sendSessionCommand(command, &noHint).ok(), "Beacon-only ambiguous RPC failed");
+    requireRoute(noHint.status() == teamserverapi::KO
+        && noHint.message().find("Multiple active routes") != std::string::npos,
+        "Beacon-only command guessed between active routes");
 
     teamserverapi::SessionSelector stop;
     stop.set_beacon_hash(beaconHash);
@@ -1158,6 +1236,7 @@ int main()
     testDurableSessionCommandBridge();
     testStopDuringPreparationRejectsCommand();
     testStaleListenerRouteUsesUniqueActiveSession();
+    testBeaconPrimaryRouteAndQueuedCancellation();
     testStaleListenerRouteDoesNotGuessBetweenActivePaths();
     testStoppingChildQueuesNoParentStop();
     return 0;

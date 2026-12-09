@@ -10,7 +10,7 @@ Le point d'entrée `c2mcp` expose une interface MCP sur l'API gRPC du TeamServer
 | `add_listener` | Crée un listener et renvoie le reçu du TeamServer avec son identifiant et son état. |
 | `stop_listener` | Demande l'arrêt d'un listener par son identifiant et renvoie le reçu du TeamServer. |
 | `list_sessions` | Sessions actives ou historique, âge de la dernière preuve de vie et estimation de disponibilité. |
-| `stop_session` | Demande l'arrêt d'une session par `beacon_hash` et `listener_hash` ; renvoie la route effectivement ciblée et l'état. |
+| `stop_session` | Demande l'arrêt d'un beacon par `beacon_hash` ; `listener_hash` est un indice de route facultatif. Renvoie la route ciblée. |
 | `list_credentials` | Liste les métadonnées et noms de champs secrets du Vault, sans leurs valeurs. |
 | `get_credential_metadata` | Lit une entrée précise par son ID complet, sans révéler ses secrets. |
 | `add_credential_from_file` | Crée une entrée depuis un fichier de secrets privé sur l'hôte MCP, sans secret dans l'appel. |
@@ -23,22 +23,23 @@ Le point d'entrée `c2mcp` expose une interface MCP sur l'API gRPC du TeamServer
 | `delete_artifact` | Supprime un artefact par son identifiant exact et renvoie le reçu du TeamServer. |
 | `list_commands` | Catalogue des commandes avec modèle de saisie, arguments, filtres d'artefacts et exemples. |
 | `get_command_help` | Syntaxe et exemples d'une commande désignée par son nom, avec une session optionnelle. |
-| `list_modules` | Modules chargés pour une session précise. |
+| `list_modules` | Modules chargés pour un beacon, avec filtre de listener facultatif. |
 | `list_local_generators` | Modules dropper ou shellcode installés localement, sans cloner de dépôt. |
 | `sync_local_generators` | Clone les dépôts manquants de la configuration locale, puis retourne les modules trouvés et les erreurs. |
 | `generate_local_dropper` | Génère un dropper avec les modules locaux installés, héberge ses fichiers sur le listener choisi et renvoie la commande d'exécution. |
 | `list_jobs` | Page de jobs durables selon le curseur du TeamServer. |
 | `get_job` | État et métadonnées d'un job, sans charger toute sa sortie. |
+| `cancel_job` | Annule une commande uniquement si sa tâche est encore dans la file du TeamServer. |
 | `read_job_output` | Au plus 4 Kio de sortie par appel, avec un décalage et les octets exacts en base64 ; décodage texte optionnel. |
 | `host_artifact` | Héberge un artefact existant sur un listener explicite ; renvoie `job_id` et `state`. |
-| `send_session_command` | Soumet une commande à une session désignée par `beacon_hash` et `listener_hash` ; renvoie `job_id` et `state`. |
+| `send_session_command` | Soumet une commande au `beacon_hash`, avec un indice `listener_hash` facultatif ; renvoie `job_id`, `state` et cet indice. |
 | `control_socks` | Démarre, arrête, lie ou délie le proxy SOCKS ; renvoie `job_id` et `state`. |
 
 Les listes d'inventaire acceptent `offset` et `limit` (1 à 100), et renvoient `next_offset` lorsqu'une autre page existe. `list_jobs` reprend `next_created_at` et `next_job_id` du TeamServer. `read_job_output` renvoie `next_offset`, `total_size` et `complete` pour lire une sortie par morceaux.
 
 `add_listener` prend `listener_type` (`http`, `https`, `tcp`, `dns` ou `github`) et les champs adaptés : `ip` et `port` pour HTTP/HTTPS/TCP, `domain` et `port` pour DNS, `project` et `token` pour GitHub. Le type doit être disponible sur le TeamServer connecté. Le jeton GitHub n'est pas repris dans le résultat. `stop_listener` prend `listener_hash`. Les deux résultats contiennent `ok`, `message`, `listener_hash` et `state` ; un état `LISTENER_STATE_STOPPING` indique que l'arrêt est en cours. Un refus métier du TeamServer donne `ok=false` et son message. Vérifier ensuite l'état courant avec `list_listeners`.
 
-`stop_session` prend `beacon_hash` et `listener_hash`. Son résultat contient `ok`, `message`, les identifiants de session et de route résolus par le TeamServer, ainsi que `state`. Un état `SESSION_STATE_STOPPING` indique une demande d'arrêt en cours ; consulter `list_sessions` ou son historique pour vérifier la suite.
+`stop_session` prend `beacon_hash` et un `listener_hash` facultatif. Le TeamServer choisit la route active unique du beacon sans indice ; si plusieurs routes sont possibles, indiquer le listener souhaité. Son résultat contient `ok`, `message`, les identifiants de session et de route résolus par le TeamServer, ainsi que `state`. Un état `SESSION_STATE_STOPPING` indique une demande d'arrêt en cours ; consulter `list_sessions` ou son historique pour vérifier la suite.
 
 `list_sessions` expose `proof_age_seconds` et `liveness`. L'état `suspected_lost` signifie qu'aucune preuve de vie n'a été vue pendant `stale_after_seconds` (30 secondes par défaut) ; **ce n'est pas une preuve que le processus est mort**. Avec `expected_checkin_seconds`, le seuil devient `expected_checkin_seconds × 1,2 × missed_proofs` (3 preuves manquées par défaut), pour tenir compte de la gigue habituelle ; `missed_proofs_estimate` est aussi retourné. `state` reste l'état de cycle de vie déclaré par le TeamServer. Une session peut encore apparaître `SESSION_STATE_RUNNING` après l'arrêt brutal du processus ; vérifier `liveness` avant d'y envoyer une commande.
 
@@ -76,7 +77,11 @@ Pour trouver un module compatible avec une session, filtrer `list_artifacts` ave
 
 `generate_local_dropper` prend `module`, `download_listener_hash`, `beacon_listener_hash`, et éventuellement `target_arch` (`x86`, `x64` ou `arm64`), `shellcode_generator` (`donut` par défaut, ou un module shellcode installé) et `additional_args` (liste de chaînes). Il consulte les modules installés sans déclencher de clone, puis utilise un répertoire temporaire pour le beacon et le shellcode intermédiaires. Le résultat structuré contient `ok`, `execution_command`, `hosted_files`, `target_os` et une erreur typée en cas d'échec. `hosted_files` permet de voir les fichiers déjà envoyés si un envoi ultérieur échoue. Certains modules tiers écrivent aussi dans leur propre répertoire de module.
 
-`host_artifact` accepte `artifact_reference` (ID ou nom exact), `listener_hash`, et un `hosted_filename` optionnel. `send_session_command` accepte `beacon_hash`, `listener_hash` et `command`. `control_socks` accepte `action` (`start`, `stop`, `bind` ou `unbind`) et exige `beacon_hash` uniquement pour `bind`. Pour un débit SOCKS élevé, envoyer temporairement `sleep 0` à la session choisie et attendre son job **avant** de lier le proxy ; restaurer ensuite le sommeil précédent. `sleep 0` provoque des check-ins sans pause et peut augmenter la charge du beacon. Pour ces trois outils, le harness peut fournir `job_id` : il doit réutiliser le même identifiant et les mêmes arguments si la réponse initiale est perdue ou incertaine. Sans identifiant fourni, le client en génère un. L'état retourné est celui du reçu du serveur, notamment `queued`, `succeeded`, `failed` ou `outcome_unknown`. Utiliser `get_job` pour suivre le job et `read_job_output` pour lire sa sortie ; une commande `queued` n'est pas encore un résultat d'exécution. Pour une commande de session, `succeeded` signifie qu'une réponse est arrivée sans erreur signalée par le module ; lire et interpréter sa sortie pour conclure sur l'opération demandée. `get_job` ajoute `route_liveness`, `proof_age_seconds` et `response_outlook="unlikely_while_stale"` lorsqu'un job reste `queued` sur une session sans preuve de vie récente. Cette indication ne clôt pas le job : la beacon peut revenir.
+`host_artifact` accepte `artifact_reference` (ID ou nom exact), `listener_hash`, et un `hosted_filename` optionnel. `send_session_command` accepte `beacon_hash`, `command` et un `listener_hash` facultatif. Le beacon est l'identifiant principal ; le listener est un indice que le TeamServer peut remplacer par l'unique route active de ce beacon. Avec plusieurs routes actives, indiquer le listener voulu. Le reçu MCP rapporte l'indice soumis, pas une preuve de route résolue. `control_socks` accepte `action` (`start`, `stop`, `bind` ou `unbind`) et exige `beacon_hash` uniquement pour `bind`. Pour un débit SOCKS élevé, envoyer temporairement `sleep 0` à la session choisie et attendre son job **avant** de lier le proxy ; restaurer ensuite le sommeil précédent. `sleep 0` provoque des check-ins sans pause et peut augmenter la charge du beacon. Pour ces trois outils, le harness peut fournir `job_id` : il doit réutiliser le même identifiant et les mêmes arguments si la réponse initiale est perdue ou incertaine. Sans identifiant fourni, le client en génère un. L'état retourné est celui du reçu du serveur, notamment `queued`, `succeeded`, `failed`, `cancelled` ou `outcome_unknown`. Utiliser `get_job` pour suivre le job et `read_job_output` pour lire sa sortie ; une commande `queued` n'est pas encore un résultat d'exécution. Pour une commande de session, `succeeded` signifie qu'une réponse est arrivée sans erreur signalée par le module ; lire et interpréter sa sortie pour conclure sur l'opération demandée. `get_job` ajoute `route_liveness`, `proof_age_seconds` et `response_outlook="unlikely_while_stale"` lorsqu'un job reste `queued` sur une session sans preuve de vie récente. Cette indication ne clôt pas le job : la beacon peut revenir.
+
+`cancel_job(job_id)` retire la tâche de la file du TeamServer, puis marque le job `cancelled` avec `error_code=cancelled_by_operator`. Si la tâche a déjà quitté cette file, l'appel est refusé avec `FAILED_PRECONDITION` car elle peut être en cours d'exécution. Une annulation répétée du même job déjà `cancelled` renvoie son état final. Aucune expiration automatique n'est déclenchée par une preuve de vie tardive.
+
+Le routage par beacon seul et `cancel_job` nécessitent un TeamServer mis à jour avec ce protocole. Un client MCP mis à jour face à une ancienne installation peut encore utiliser le couple beacon/listener, mais l'annulation RPC n'y est pas disponible.
 
 `read_job_output` utilise UTF-8 par défaut. Si `text_decode_error` est présent, les octets restent accessibles dans `data_base64`. Pour un module Windows qui renvoie du texte dans la page de code occidentale, relancer avec `text_encoding="cp1252"` ; `latin-1` est aussi accepté. Le décodage s'applique à chaque morceau : pour du texte UTF-8 coupé entre deux morceaux, assembler les octets base64 avant de décoder.
 
@@ -91,11 +96,11 @@ C2Client/.venv/bin/python scripts/mcp_operator.py guide
 C2Client/.venv/bin/python scripts/mcp_operator.py sessions
 C2Client/.venv/bin/python scripts/mcp_operator.py help whoami
 C2Client/.venv/bin/python scripts/mcp_operator.py run \
-  --beacon-hash HASH --listener-hash HASH --command whoami \
+  --beacon-hash HASH --command whoami \
   --ensure-module --text-encoding cp1252
 ```
 
-Il utilise les mêmes variables `C2_*` que `c2mcp`, renvoie un objet JSON sur `stdout` et suit chaque job jusqu'à son résultat ou à un délai. `--ensure-module` consulte `list_modules` et charge le module si nécessaire. Il refuse par défaut une session dont la preuve de vie est inconnue ou en retard ; `--allow-unconfirmed` laisse l'opérateur passer outre après vérification. Pour préserver les octets sans doubler une sortie texte, ajouter `--include-base64`. Le script ne découvre aucun identifiant secret et ne stocke pas le mot de passe.
+Il utilise les mêmes variables `C2_*` que `c2mcp`, renvoie un objet JSON sur `stdout` et suit chaque job jusqu'à son résultat ou à un délai. `--ensure-module` consulte `list_modules` et charge le module si nécessaire. Après un redémarrage du TeamServer, son inventaire mémoire peut être vide alors que la beacon conserve ses modules. Si le chargement répond précisément `Module already loaded`, le script poursuit la commande et signale `module_state_reconciled=true` ; le TeamServer rétablit aussi ce module dans son inventaire. Il refuse par défaut une session dont la preuve de vie est inconnue ou en retard ; `--allow-unconfirmed` laisse l'opérateur passer outre après vérification. Pour préserver les octets sans doubler une sortie texte, ajouter `--include-base64`. Le script ne découvre aucun identifiant secret et ne stocke pas le mot de passe.
 
 Lors d'un test Windows, utiliser un beacon et des DLL du même build. Une DLL d'un autre build peut être acceptée par le chargeur puis faire tomber le processus ; un job suivant peut alors rester `queued` même si la session est encore affichée `RUNNING`. Le protocole actuel n'impose pas de version d'ABI commune avant l'appel du constructeur du module.
 

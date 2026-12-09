@@ -98,7 +98,7 @@ async def test_mcp_read_only_tools_use_teamserver_and_bound_results():
             "list_listeners", "add_listener", "stop_listener", "list_sessions",
             "list_credentials", "get_credential_metadata", "add_credential_from_file",
             "rotate_credential_from_file", "list_artifacts", "list_commands",
-            "stop_session", "control_socks", "upload_artifact", "download_artifact",
+            "stop_session", "control_socks", "cancel_job", "upload_artifact", "download_artifact",
             "download_artifact_to_file",
             "install_tool", "delete_artifact",
             "get_command_help", "list_modules", "list_jobs", "get_job", "read_job_output",
@@ -109,14 +109,14 @@ async def test_mcp_read_only_tools_use_teamserver_and_bound_results():
                    for tool in tools.tools if tool.name not in {
                        "host_artifact", "send_session_command", "sync_local_generators",
                        "generate_local_dropper", "add_listener", "stop_listener", "stop_session",
-                       "control_socks", "upload_artifact", "download_artifact_to_file",
+                       "control_socks", "cancel_job", "upload_artifact", "download_artifact_to_file",
                        "install_tool", "delete_artifact", "add_credential_from_file",
                        "rotate_credential_from_file"})
         assert all(tool.annotations and not tool.annotations.read_only_hint
                    for tool in tools.tools if tool.name in {
                        "host_artifact", "send_session_command", "sync_local_generators",
                        "generate_local_dropper", "add_listener", "stop_listener", "stop_session",
-                       "control_socks", "upload_artifact", "download_artifact_to_file",
+                       "control_socks", "cancel_job", "upload_artifact", "download_artifact_to_file",
                        "install_tool", "delete_artifact", "add_credential_from_file",
                        "rotate_credential_from_file"})
         assert factory_calls == []  # Discovery works while TeamServer is unavailable.
@@ -140,6 +140,9 @@ async def test_mcp_read_only_tools_use_teamserver_and_bound_results():
             "commands"][0]["examples"] == ["help sleep"]
         assert (await client.call_tool("get_command_help", {"command": "help"})).structured_content[
             "help"] == "Help text"
+        assert (await client.call_tool("get_command_help", {
+            "command": "help", "beacon_hash": "beacon-1",
+        })).structured_content["help"] == "Help text"
         assert (await client.call_tool("list_modules", {
             "beacon_hash": "beacon-1", "listener_hash": "listener-1",
         })).structured_content["modules"][0]["name"] == "sample"
@@ -415,6 +418,27 @@ async def test_mcp_queued_job_reports_stale_route_without_changing_durable_state
 
 
 @pytest.mark.anyio
+async def test_mcp_queued_job_without_listener_hint_uses_unique_beacon_route():
+    class JobClient:
+        def getJobExecutionRecord(self, job_id):
+            return pb.JobExecutionRecord(
+                job_id=job_id, operation="session_command", state="queued",
+                normalized_input='{"beacon_hash":"beacon","listener_hash":"","command":"pwd"}',
+            )
+
+        def listSessions(self):
+            return [pb.Session(beacon_hash="beacon", listener_hash="current-route",
+                               state=pb.SESSION_STATE_RUNNING, last_proof_of_life="100")]
+
+    async with Client(build_server(JobClient), raise_exceptions=True) as client:
+        result = (await client.call_tool("get_job", {
+            "job_id": "job-1", "stale_after_seconds": 5,
+        })).structured_content
+    assert result["listener_hash_observed"] == "current-route"
+    assert result["response_outlook"] == "unlikely_while_stale"
+
+
+@pytest.mark.anyio
 async def test_mcp_add_and_stop_listener_return_teamserver_ack_without_secret():
     class ListenerClient:
         available_listener_types = ("http", "https", "tcp", "dns", "github")
@@ -527,6 +551,9 @@ async def test_mcp_stop_session_returns_resolved_route_and_server_rejection():
         accepted = (await client.call_tool("stop_session", {
             "beacon_hash": " beacon-1 ", "listener_hash": " old-route ",
         })).structured_content
+        beacon_only = (await client.call_tool("stop_session", {
+            "beacon_hash": "beacon-2",
+        })).structured_content
         rejected = (await client.call_tool("stop_session", {
             "beacon_hash": "missing", "listener_hash": "route",
         })).structured_content
@@ -539,8 +566,9 @@ async def test_mcp_stop_session_returns_resolved_route_and_server_rejection():
         "ok": False, "message": "Session not found.", "beacon_hash": "",
         "listener_hash": "", "state": "SESSION_STATE_UNSPECIFIED",
     }
+    assert beacon_only["listener_hash"] == "resolved-route"
     assert [(item.beacon_hash, item.listener_hash) for item in fake.selectors] == [
-        ("beacon-1", "old-route"), ("missing", "route"),
+        ("beacon-1", "old-route"), ("beacon-2", ""), ("missing", "route"),
     ]
 
 
@@ -922,7 +950,7 @@ async def test_invalid_mcp_arguments_are_rejected_before_connection():
             ("list_sessions", {"stale_after_seconds": 0}),
             ("list_sessions", {"expected_checkin_seconds": -1}),
             ("list_sessions", {"missed_proofs": 1}),
-            ("stop_session", {"beacon_hash": "beacon", "listener_hash": "  "}),
+            ("stop_session", {"beacon_hash": "  "}),
             ("control_socks", {"action": "invalid"}),
             ("control_socks", {"action": "bind"}),
             ("control_socks", {"action": "stop", "beacon_hash": "beacon"}),
@@ -936,9 +964,9 @@ async def test_invalid_mcp_arguments_are_rejected_before_connection():
             ("install_tool", {"artifact_id": "artifact", "filename": "../tool.exe"}),
             ("install_tool", {"artifact_id": "artifact", "filename": "tool name.exe"}),
             ("delete_artifact", {"artifact_id": "  "}),
-            ("get_command_help", {"command": "help", "beacon_hash": "only-one"}),
+            ("get_command_help", {"command": "help", "listener_hash": "only-listener"}),
             ("get_command_help", {"command": "loadModule Whoami.dll"}),
-            ("list_modules", {"beacon_hash": "b", "listener_hash": ""}),
+            ("list_modules", {"beacon_hash": ""}),
             ("list_local_generators", {"kind": "unknown"}),
             ("sync_local_generators", {"kind": "dropper", "limit": 101}),
             ("generate_local_dropper", {"module": "", "download_listener_hash": "d", "beacon_listener_hash": "b"}),
@@ -946,6 +974,7 @@ async def test_invalid_mcp_arguments_are_rejected_before_connection():
                                         "beacon_listener_hash": "b", "target_arch": "wrong"}),
             ("list_jobs", {"page_size": 101}),
             ("get_job", {"job_id": "a", "stale_after_seconds": 0}),
+            ("cancel_job", {"job_id": "  "}),
             ("read_job_output", {"job_id": "job-1", "max_bytes": 4097}),
             ("read_job_output", {"job_id": "job-1", "text_encoding": "unknown"}),
             ("host_artifact", {"artifact_reference": "", "listener_hash": "listener"}),
@@ -1007,7 +1036,8 @@ async def test_mcp_send_session_command_returns_receipt_without_loading_output()
             "command": "whoami", "job_id": "harness-command-1",
         })).structured_content
 
-    assert receipt == {"job_id": "harness-command-1", "state": "outcome_unknown"}
+    assert receipt == {"job_id": "harness-command-1", "state": "outcome_unknown",
+                       "listener_hash_hint": "listener-1"}
     assert len(fake.submissions) == 1
     request, origin = fake.submissions[0]
     assert (request.command_id, request.session.beacon_hash, request.session.listener_hash,
@@ -1033,7 +1063,38 @@ async def test_mcp_send_session_command_preserves_job_id_when_outcome_is_uncerta
             "command": "whoami", "job_id": "harness-command-2",
         })).structured_content
 
-    assert receipt == {"job_id": "harness-command-2", "state": "outcome_unknown"}
+    assert receipt == {"job_id": "harness-command-2", "state": "outcome_unknown",
+                       "listener_hash_hint": "listener-1"}
+
+
+@pytest.mark.anyio
+async def test_mcp_beacon_only_route_and_queued_cancellation():
+    class CommandClient:
+        def __init__(self):
+            self.submission = None
+
+        def sendSessionCommandRecord(self, request, *, origin):
+            self.submission = request
+            return pb.JobExecutionRecord(job_id=request.command_id, operation="session_command",
+                                         state="queued")
+
+        def cancelJobExecutionRecord(self, job_id):
+            assert job_id == "queued-job"
+            return pb.JobExecutionRecord(job_id=job_id, operation="session_command",
+                                         state="cancelled", error_code="cancelled_by_operator")
+
+    fake = CommandClient()
+    async with Client(build_server(lambda: fake), raise_exceptions=True) as client:
+        receipt = (await client.call_tool("send_session_command", {
+            "beacon_hash": "beacon-1", "command": "pwd", "job_id": "queued-job",
+        })).structured_content
+        cancelled = (await client.call_tool("cancel_job", {"job_id": "queued-job"})).structured_content
+
+    assert receipt == {"job_id": "queued-job", "state": "queued", "listener_hash_hint": ""}
+    assert fake.submission.session.beacon_hash == "beacon-1"
+    assert fake.submission.session.listener_hash == ""
+    assert cancelled["state"] == "cancelled"
+    assert cancelled["error_code"] == "cancelled_by_operator"
 
 
 def test_job_record_lookup_does_not_fetch_large_output():

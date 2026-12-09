@@ -5,6 +5,7 @@
 #include <chrono>
 #include <charconv>
 #include <cctype>
+#include <cmath>
 #include <cstdlib>
 #include <ctime>
 #include <iomanip>
@@ -330,7 +331,7 @@ std::string TeamServerListenerSessionService::resolveActiveListenerHash(
     bool& ambiguous) const
 {
     ambiguous = false;
-    if (beaconHash.empty() || requestedListenerHash.empty())
+    if (beaconHash.empty())
         return {};
 
     std::string fallback;
@@ -1093,7 +1094,19 @@ grpc::Status TeamServerListenerSessionService::streamSessions(const TeamServerLi
             sessionTmp.set_arch(session->getArch());
             sessionTmp.set_privilege(session->getPrivilege());
             sessionTmp.set_os(session->getOs());
-            sessionTmp.set_last_proof_of_life(session->getLastProofOfLife());
+            const std::string proofAge = session->getLastProofOfLife();
+            sessionTmp.set_last_proof_of_life(proofAge);
+            try
+            {
+                std::size_t consumed = 0;
+                const double ageSeconds = std::stod(proofAge, &consumed);
+                const auto observedAt = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::system_clock::now().time_since_epoch()).count();
+                if (consumed == proofAge.size() && std::isfinite(ageSeconds) && ageSeconds >= 0
+                    && ageSeconds * 1000 <= static_cast<double>(observedAt))
+                    sessionTmp.set_last_seen_at_ms(observedAt - static_cast<std::int64_t>(ageSeconds * 1000));
+            }
+            catch (const std::exception&) {}
             sessionTmp.set_killed(session->isSessionKilled());
             sessionTmp.set_internal_ips(session->getInternalIps());
             sessionTmp.set_process_id(session->getProcessId());
@@ -1295,6 +1308,7 @@ grpc::Status TeamServerListenerSessionService::sendSessionCommand(const teamserv
         }
 
         c2Message.set_uuid(commandId);
+        std::lock_guard<std::mutex> queueLock(m_commandQueueMutex);
         if (!listeners[i]->queueTaskIfSessionAlive(beaconHash, listenerHash, c2Message))
         {
             response->set_message("Session stop in progress.");
@@ -1326,6 +1340,50 @@ grpc::Status TeamServerListenerSessionService::sendSessionCommand(const teamserv
     response->set_message("Session not found.");
     m_logger->trace("SendSessionCommand end");
     return grpc::Status::OK;
+}
+
+bool TeamServerListenerSessionService::cancelQueuedCommand(
+    const std::string& commandId, const std::string& beaconHash)
+{
+    if (commandId.empty() || beaconHash.empty())
+        return false;
+    std::lock_guard<std::mutex> queueLock(m_commandQueueMutex);
+    for (const auto& listener : listenerSnapshot())
+    {
+        if (!listener)
+            continue;
+        for (const auto& session : listener->getSessionsSnapshot())
+        {
+            if (!session || session->getBeaconHash() != beaconHash
+                || !session->cancelQueuedTask(commandId))
+                continue;
+
+            std::string instruction;
+            {
+                std::lock_guard<std::mutex> lock(m_sentCommandsMutex);
+                const auto command = std::find_if(m_sentCommands.begin(), m_sentCommands.end(),
+                    [&](const BeaconCommandContext& context)
+                    { return context.commandId == commandId && context.beaconHash == beaconHash; });
+                if (command != m_sentCommands.end())
+                {
+                    instruction = command->instruction;
+                    m_sentCommands.erase(command);
+                }
+            }
+            applyModuleResult(beaconHash, session->getListenerHash(), commandId, instruction, false);
+            if (!instruction.empty())
+            {
+                std::lock_guard<std::mutex> lock(m_recurringRoutesMutex);
+                const auto route = m_recurringRoutes.find(instruction);
+                if (route != m_recurringRoutes.end()
+                    && route->second.first == beaconHash
+                    && route->second.second == session->getListenerHash())
+                    m_recurringRoutes.erase(route);
+            }
+            return true;
+        }
+    }
+    return false;
 }
 
 int TeamServerListenerSessionService::handleCmdResponse()
@@ -1425,7 +1483,9 @@ int TeamServerListenerSessionService::handleCmdResponse()
                 }
 
                 if (trackedCommand)
-                    applyModuleResult(beaconHash, listenerHash, commandId, responseInstruction, errorMsg.empty());
+                    applyModuleResult(beaconHash, listenerHash, commandId, responseInstruction,
+                        errorMsg.empty() || (responseInstruction == LoadC2ModuleCmd
+                            && c2Message.errorCode() == ERROR_MODULE_ALREADY_LOADED));
 
                 if (keepCommandContext)
                 {
