@@ -1,21 +1,21 @@
 {
-  "release_tag": "0.19.0",
+  "release_tag": "0.20.0",
   "windows": {
     "repo": "maxDcb/C2Implant",
-    "tag": "0.19.0",
-    "commit": "9b506e41a2b35dba0c4efb4f52af9f1ca58bcced",
+    "tag": "0.20.0",
+    "commit": "e8e69535892507c1cec94f9ad7e8dadeb52599b3",
     "assets": {
-      "C2Implant-windows-x86.zip": "sha256:e57294491d7d0d88595d1b22c939ee1e48f4866508b348e6b411928e9c7617fd",
-      "C2Implant-windows-x64.zip": "sha256:a9b96283153cb1d42a6e31efbd750aff5d5ab457ce0cd0c1b7a690acdddadea7",
-      "C2Implant-windows-arm64.zip": "sha256:9bc343c4b7670cc0bde74a71b6e4a8f85e6116767fcf9d1000671a16225b4366"
+      "C2Implant-windows-x86.zip": "sha256:81e329e3ce89cb257efa680833e239767a83ab478b99b5617310c282f7d74eae",
+      "C2Implant-windows-x64.zip": "sha256:a3631d8fe2880f9a89605cfe5e00dff6c633b87e923e1776800cf798c50cb104",
+      "C2Implant-windows-arm64.zip": "sha256:88218a194f858ec273793b1adc36adec2a2813430b8653753b30283fa30a456a"
     }
   },
   "linux": {
     "repo": "maxDcb/C2LinuxImplant",
-    "tag": "0.19.0",
-    "commit": "6e92c4ee831ae97b400ff45ce996978baac2ad1b",
+    "tag": "0.20.0",
+    "commit": "b81e851dbb4946f43e081705851187bc9be3dc74",
     "assets": {
-      "Release.tar.gz": "sha256:3bb51120a7130fff5c2959b72c5ba7ccd67f9bd6059bde76c8f8caf9bfea4d9a"
+      "Release.tar.gz": "sha256:c3c33aac5ff25f9f2a18ebd034ac302aa591d4685c9da419bbd0ce06b803ec59"
     }
   }
 }
