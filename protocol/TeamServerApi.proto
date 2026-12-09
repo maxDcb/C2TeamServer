@@ -27,6 +27,7 @@ service TeamServerApi
   rpc DeleteCredential(CredentialSelector) returns (OperationAck) {}
   rpc ListCommands(CommandQuery) returns (stream CommandSpec) {}
   rpc ListModules(SessionSelector) returns (stream LoadedModule) {}
+  rpc GetModuleInventory(SessionSelector) returns (ModuleInventoryResponse) {}
 
   rpc GetCommandHelp(CommandHelpRequest) returns (CommandHelpResponse) {}
   rpc SubmitJob(SubmitJobRequest) returns (JobExecutionRecord) {}
@@ -377,6 +378,14 @@ message LoadedModule
   int32 load_count = 7;
 }
 
+message ModuleInventoryResponse
+{
+  // known: a new beacon observed by this server; unknown: the beacon hash
+  // existed before restart, so unreported modules may still be loaded.
+  string inventory_state = 1;
+  repeated LoadedModule modules = 2;
+}
+
 
 message CommandAck
 {
@@ -436,6 +445,10 @@ message JobExecutionRecord
   string origin = 14;
   // Listener used to enqueue a session task; empty for other operations or failed dispatch.
   string resolved_listener_hash = 15;
+  // Server queue observations; dequeued does not prove beacon receipt or execution.
+  string queue_phase = 16;
+  int64 last_dequeued_at = 17;
+  int64 last_requeued_at = 18;
 }
 
 message GetJobOutputChunkRequest

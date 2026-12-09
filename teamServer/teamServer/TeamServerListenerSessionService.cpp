@@ -394,6 +394,34 @@ void TeamServerListenerSessionService::setJobResultHandler(
     m_jobResultHandler = std::move(handler);
 }
 
+void TeamServerListenerSessionService::setJobQueueHandler(Listener::TaskQueueObserver handler)
+{
+    m_jobQueueHandler = std::move(handler);
+}
+
+void TeamServerListenerSessionService::markInventoryUnknownForBeacons(
+    const std::vector<std::string>& beaconHashes)
+{
+    std::lock_guard<std::mutex> lock(m_loadedModulesMutex);
+    m_unknownInventoryBeacons.insert(beaconHashes.begin(), beaconHashes.end());
+}
+
+std::string TeamServerListenerSessionService::moduleInventoryState(const std::string& beaconHash) const
+{
+    {
+        std::lock_guard<std::mutex> lock(m_loadedModulesMutex);
+        if (m_unknownInventoryBeacons.count(beaconHash)) return "unknown";
+    }
+    for (const auto& listener : listenerSnapshot())
+    {
+        if (!listener) continue;
+        for (const auto& session : listener->getSessionsSnapshot())
+            if (session && session->getBeaconHash() == beaconHash)
+                return "known";
+    }
+    return "unknown";
+}
+
 grpc::Status TeamServerListenerSessionService::streamListeners(const TeamServerListenerSessionService::ListenerEmitter& emit)
 {
     m_logger->trace("ListListeners");
@@ -1309,6 +1337,8 @@ grpc::Status TeamServerListenerSessionService::sendSessionCommand(const teamserv
 
         c2Message.set_uuid(commandId);
         std::lock_guard<std::mutex> queueLock(m_commandQueueMutex);
+        if (m_jobQueueHandler)
+            listeners[i]->setTaskQueueObserver(m_jobQueueHandler);
         if (!listeners[i]->queueTaskIfSessionAlive(beaconHash, listenerHash, c2Message))
         {
             response->set_message("Session stop in progress.");

@@ -451,6 +451,12 @@ class GrpcClient:
             session = TeamServerApi_pb2.SessionSelector()
         return self._stream_rpc("ListModules", lambda: self.stub.ListModules(session, metadata=self.metadata))
 
+    def getModuleInventory(self, session: Any) -> Any:
+        """Return tracked modules and whether the inventory is complete."""
+
+        return self._unary_rpc("GetModuleInventory", lambda: self.stub.GetModuleInventory(
+            session, metadata=self.metadata))
+
     def stopSession(self, session: Any) -> Any:
         """Terminate a session."""
 

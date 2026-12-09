@@ -119,10 +119,13 @@ JobExecution readJob(sqlite3_stmt* statement)
     job.operatorUsername = columnString(statement, 12);
     job.origin = columnString(statement, 13);
     job.resolvedListenerHash = columnString(statement, 14);
+    job.queuePhase = columnString(statement, 15);
+    job.lastDequeuedAt = sqlite3_column_int64(statement, 16);
+    job.lastRequeuedAt = sqlite3_column_int64(statement, 17);
     return job;
 }
 
-constexpr const char* JobColumns = "job_id,operation,normalized_input,request_hash,state,created_at,queued_at,completed_at,error_code,error_message,output_inline,output_size,operator_username,origin,resolved_listener_hash";
+constexpr const char* JobColumns = "job_id,operation,normalized_input,request_hash,state,created_at,queued_at,completed_at,error_code,error_message,output_inline,output_size,operator_username,origin,resolved_listener_hash,queue_phase,last_dequeued_at,last_requeued_at";
 
 void addEvent(sqlite3* db, const std::string& jobId, const std::string& state)
 {
@@ -190,7 +193,7 @@ SqliteJobRepository::SqliteJobRepository(const std::string& path)
             if (version.step() != SQLITE_ROW) fail(m_db, "Read schema version");
             return sqlite3_column_int64(version.get(), 0);
         }();
-        if (currentVersion > 5)
+        if (currentVersion > 6)
             throw JobError(JobErrorCode::storage, "Database schema is newer than this server.");
         if (currentVersion == 0)
         {
@@ -276,6 +279,16 @@ SqliteJobRepository::SqliteJobRepository(const std::string& path)
             record.integer(1, nowMillis());
             record.step();
         }
+        if (currentVersion < 6)
+        {
+            run(m_db, "ALTER TABLE job_executions ADD COLUMN queue_phase TEXT NOT NULL DEFAULT ''");
+            run(m_db, "ALTER TABLE job_executions ADD COLUMN last_dequeued_at INTEGER NOT NULL DEFAULT 0");
+            run(m_db, "ALTER TABLE job_executions ADD COLUMN last_requeued_at INTEGER NOT NULL DEFAULT 0");
+            // Existing unfinished jobs lack queue observations and will be recovered as unknown.
+            Statement record(m_db, "INSERT INTO schema_migrations(version,applied_at) VALUES(6,?)");
+            record.integer(1, nowMillis());
+            record.step();
+        }
         migration.commit();
         run(m_db, "PRAGMA foreign_keys=ON");
         if (pragma("PRAGMA foreign_keys") != "1")
@@ -339,6 +352,20 @@ JobExecution SqliteJobRepository::recordResolvedRoute(const std::string& jobId, 
     auto result = getUnlocked(jobId);
     transaction.commit();
     return result;
+}
+
+void SqliteJobRepository::recordQueuePresence(const std::string& jobId, bool inServerQueue)
+{
+    if (jobId.empty()) return;
+    std::lock_guard<std::mutex> lock(m_mutex);
+    Statement update(m_db, inServerQueue
+        ? "UPDATE job_executions SET queue_phase='server_queue',last_requeued_at=? "
+          "WHERE job_id=? AND operation='session_command' AND state='queued'"
+        : "UPDATE job_executions SET queue_phase='dequeued',last_dequeued_at=? "
+          "WHERE job_id=? AND operation='session_command' AND state='queued'");
+    update.integer(1, nowMillis());
+    update.text(2, jobId);
+    update.step();
 }
 
 JobOutputChunk SqliteJobRepository::outputChunk(const std::string& jobId,
@@ -432,7 +459,7 @@ JobExecution SqliteJobRepository::transition(const std::string& jobId, const std
         throw JobError(JobErrorCode::invalid_transition, "Illegal job state transition.");
     std::lock_guard<std::mutex> lock(m_mutex);
     Transaction transaction(m_db);
-    Statement update(m_db, "UPDATE job_executions SET state=?,queued_at=CASE WHEN ?='queued' THEN ? ELSE queued_at END,completed_at=CASE WHEN ? IN ('succeeded','failed','cancelled','outcome_unknown') THEN ? ELSE completed_at END,error_code=?,error_message=?,output_inline=?,output_size=? WHERE job_id=? AND state=?");
+    Statement update(m_db, "UPDATE job_executions SET state=?,queued_at=CASE WHEN ?='queued' THEN ? ELSE queued_at END,completed_at=CASE WHEN ? IN ('succeeded','failed','cancelled','outcome_unknown') THEN ? ELSE completed_at END,error_code=?,error_message=?,output_inline=?,output_size=?,queue_phase=CASE WHEN ?='queued' AND operation='session_command' THEN 'server_queue' ELSE queue_phase END WHERE job_id=? AND state=?");
     update.text(1, toState);
     update.text(2, toState);
     update.integer(3, nowMillis());
@@ -442,8 +469,9 @@ JobExecution SqliteJobRepository::transition(const std::string& jobId, const std
     update.text(7, errorMessage);
     update.blob(8, output);
     update.integer(9, observedOutputSize >= 0 ? observedOutputSize : static_cast<std::int64_t>(output.size()));
-    update.text(10, jobId);
-    update.text(11, fromState);
+    update.text(10, toState);
+    update.text(11, jobId);
+    update.text(12, fromState);
     update.step();
     if (sqlite3_changes(m_db) != 1)
     {

@@ -615,6 +615,11 @@ void testModuleTrackingBlocksDuplicateLoadsAndListsLoadedModules()
             return 0;
         });
 
+    service.markInventoryUnknownForBeacons({"ABCDEFGH12345678ABCDEFGH12345678"});
+    assert(service.moduleInventoryState("ABCDEFGH12345678ABCDEFGH12345678") == "unknown");
+    primaryListener->addSession("listener-primary", "new-beacon", "host", "user", "x64", "admin", "Linux");
+    assert(service.moduleInventoryState("new-beacon") == "known");
+
     teamserverapi::SessionCommandRequest loadCommand;
     loadCommand.mutable_session()->set_beacon_hash("ABCDEFGH12345678ABCDEFGH12345678");
     loadCommand.mutable_session()->set_listener_hash("listener-primary");
@@ -875,6 +880,8 @@ void testDurableSessionCommandBridge()
                 repository->recordResolvedRoute(job.jobId, ack.resolved_listener_hash());
             return ack.status() == teamserverapi::OK ? std::string{} : ack.message();
         });
+    service.setJobQueueHandler([&](const std::string& commandId, bool inServerQueue)
+    { repository->recordQueuePresence(commandId, inServerQueue); });
     service.setJobResultHandler([&](const teamserverapi::CommandResult& result)
     {
         application->complete(result.command_id(), result.status() == teamserverapi::OK, result.output(),
@@ -887,6 +894,9 @@ void testDurableSessionCommandBridge()
         "Session job omitted its durable resolved route");
     auto task = listener->getTask("ABCDEFGH12345678ABCDEFGH12345678");
     requireBridge(task.uuid() == "job-bridge-1", "Beacon task lost its job ID");
+    requireBridge(application->get("job-bridge-1").queuePhase == "dequeued"
+        && application->get("job-bridge-1").lastDequeuedAt > 0,
+        "Dequeue stage was not recorded for the job");
     requireBridge(!service.cancelQueuedCommand("job-bridge-1", "ABCDEFGH12345678ABCDEFGH12345678"),
         "Delivered task was incorrectly cancelled");
     task.set_returnvalue(std::string("A\0\xff", 3));

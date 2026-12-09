@@ -25,12 +25,12 @@ Le point d'entrée `c2mcp` expose une interface MCP sur l'API gRPC du TeamServer
 | `delete_artifact` | Supprime un artefact par son identifiant exact et renvoie le reçu du TeamServer. |
 | `list_commands` | Catalogue des commandes avec modèle de saisie, arguments, filtres d'artefacts et exemples. |
 | `get_command_help` | Syntaxe et exemples d'une commande désignée par son nom, avec une session optionnelle. |
-| `list_modules` | Modules chargés pour un beacon, avec filtre de listener facultatif. |
+| `list_modules` | Modules suivis pour un beacon, avec filtre de listener facultatif et `inventory_state` (`known` ou `unknown`). |
 | `list_local_generators` | Modules dropper ou shellcode installés localement, sans cloner de dépôt. |
 | `sync_local_generators` | Clone les dépôts manquants de la configuration locale, puis retourne les modules trouvés et les erreurs. |
 | `generate_local_dropper` | Génère un dropper avec les modules locaux installés, héberge ses fichiers sur le listener choisi et renvoie la commande d'exécution. |
 | `list_jobs` | Page de jobs durables selon le curseur du TeamServer. |
-| `get_job` | État et métadonnées d'un job, sans charger toute sa sortie. |
+| `get_job` | État, étape de file et diagnostic de délai d'un job, sans charger toute sa sortie. |
 | `cancel_job` | Annule une commande uniquement si sa tâche est encore dans la file du TeamServer. |
 | `read_job_output` | Au plus 4 Kio de sortie par appel, avec un décalage et les octets exacts en base64 ; décodage texte optionnel. |
 | `host_artifact` | Héberge un artefact existant sur un listener explicite ; renvoie `job_id` et `state`. |
@@ -46,6 +46,10 @@ Les listes d'inventaire acceptent `offset` et `limit` (1 à 100), et renvoient `
 `stop_session` prend `beacon_hash` et un `listener_hash` facultatif. Le TeamServer choisit la route active unique du beacon sans indice ; si plusieurs routes sont possibles, indiquer le listener souhaité. Son résultat contient `ok`, `message`, les identifiants de session et de route résolus par le TeamServer, ainsi que `state`. Un état `SESSION_STATE_STOPPING` indique une demande d'arrêt en cours ; consulter `list_sessions` ou son historique pour vérifier la suite.
 
 `list_sessions` expose `proof_age_seconds` et `liveness`. L'état `suspected_lost` signifie qu'aucune preuve de vie n'a été vue pendant `stale_after_seconds` (30 secondes par défaut) ; **ce n'est pas une preuve que le processus est mort**. Avec `expected_checkin_seconds`, le seuil devient `expected_checkin_seconds × 1,2 × missed_proofs` (3 preuves manquées par défaut), pour tenir compte de la gigue habituelle ; `missed_proofs_estimate` est aussi retourné. `state` reste l'état de cycle de vie déclaré par le TeamServer. Une session peut encore apparaître `SESSION_STATE_RUNNING` après l'arrêt brutal du processus ; vérifier `liveness` avant d'y envoyer une commande.
+
+`get_job` conserve l'état durable `queued` tant qu'aucune réponse n'arrive. `queue_phase=server_queue` signifie que la tâche est encore dans la file du TeamServer ; `queue_phase=dequeued` signifie qu'elle en est sortie, sans prouver sa réception ni son exécution par la beacon. `last_dequeued_at` et `last_requeued_at` sont des horodatages Unix en millisecondes. `phase_age_seconds` et `phase_wait_status=overdue` utilisent `response_timeout_seconds` (120 secondes par défaut) comme **diagnostic**, sans transformer le job en échec ni déclarer la beacon morte. Une erreur de transport peut remettre la tâche en file. `response_outlook` reste un diagnostic distinct fondé sur la preuve de vie et la route.
+
+`list_modules` renvoie `inventory_state=unknown` lorsque le hash de beacon existait déjà dans l'historique avant le démarrage du TeamServer, ou lorsque le TeamServer connecté ne prend pas encore en charge cette information. Une liste vide signifie alors seulement qu'aucun module n'est suivi par ce processus ; des modules peuvent encore être chargés dans la beacon. Les modules observés depuis ce démarrage restent listés, mais ne rendent pas l'inventaire exhaustif. `known` signifie qu'aucune session portant ce hash n'était connue avant ce démarrage, pas que la beacon atteste elle-même son inventaire.
 
 ### Credentials du Vault
 

@@ -286,6 +286,32 @@ void testResolvedRouteSurvivesCancellationAndReopen()
         "Resolved route was not durable after restart");
 }
 
+void testQueueObservationsSurviveReopenWithoutClaimingDelivery()
+{
+    TempDb temp;
+    {
+        auto repository = std::make_shared<SqliteJobRepository>(temp.path());
+        JobApplicationService application(repository, 65536, [](const JobExecution&) { return std::string{}; });
+        const auto queued = application.submit("observed-job", "session_command",
+            R"({"beacon_hash":"beacon","command":"pwd"})");
+        require(queued.queuePhase == "server_queue", "New session job has no server queue phase");
+        repository->recordQueuePresence("observed-job", false);
+        const auto dequeued = repository->get("observed-job");
+        require(dequeued.queuePhase == "dequeued" && dequeued.lastDequeuedAt > 0,
+            "Queue removal was not recorded");
+        require(dequeued.state == "queued", "Queue removal falsely completed the job");
+        repository->recordQueuePresence("observed-job", true);
+        const auto restored = repository->get("observed-job");
+        require(restored.queuePhase == "server_queue" && restored.lastRequeuedAt > 0,
+            "Queue restoration was not recorded");
+        repository->recordQueuePresence("not-a-job", false);
+    }
+    SqliteJobRepository reopened(temp.path());
+    require(reopened.get("observed-job").lastDequeuedAt > 0
+        && reopened.get("observed-job").lastRequeuedAt > 0,
+        "Queue observations were not durable");
+}
+
 void testVersionThreeJobMigrationPreservesEvents()
 {
     TempDb temp;
@@ -358,7 +384,7 @@ void testAtomicityAndStartupFailures()
         SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr) == SQLITE_OK, "Open future SQLite failed");
     require(sqlite3_exec(futureDb,
         "CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);"
-        "INSERT INTO schema_migrations(version,applied_at) VALUES(6,1);",
+        "INSERT INTO schema_migrations(version,applied_at) VALUES(7,1);",
         nullptr, nullptr, &error) == SQLITE_OK, "Create future schema failed");
     sqlite3_close_v2(futureDb);
     expectError([&] { SqliteJobRepository invalid(future.string()); }, JobErrorCode::storage);
@@ -377,6 +403,7 @@ int main()
         testOutputLimitAndConcurrency();
         testCancelQueuedSessionJob();
         testResolvedRouteSurvivesCancellationAndReopen();
+        testQueueObservationsSurviveReopenWithoutClaimingDelivery();
         testVersionThreeJobMigrationPreservesEvents();
         testAtomicityAndStartupFailures();
     }

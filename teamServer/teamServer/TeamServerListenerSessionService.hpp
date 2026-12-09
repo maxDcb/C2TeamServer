@@ -8,6 +8,7 @@
 #include <shared_mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include <grpcpp/support/status.h>
@@ -47,12 +48,15 @@ public:
     grpc::Status streamSessions(const SessionEmitter& emit);
     grpc::Status stopSession(const teamserverapi::SessionSelector& sessionToStop, teamserverapi::OperationAck* response);
     grpc::Status streamModulesForSession(const teamserverapi::SessionSelector& targetSession, const ModuleEmitter& emit) const;
+    void markInventoryUnknownForBeacons(const std::vector<std::string>& beaconHashes);
+    std::string moduleInventoryState(const std::string& beaconHash) const;
     grpc::Status sendSessionCommand(const teamserverapi::SessionCommandRequest& command, teamserverapi::CommandAck* response);
     bool cancelQueuedCommand(const std::string& commandId, const std::string& beaconHash);
 
     int handleCmdResponse();
     bool isListenerAlive(const std::string& listenerHash) const;
     void setJobResultHandler(std::function<void(const teamserverapi::CommandResult&)> handler);
+    void setJobQueueHandler(Listener::TaskQueueObserver handler);
 
 private:
     std::shared_ptr<spdlog::logger> m_logger;
@@ -74,6 +78,7 @@ private:
     std::shared_ptr<TeamServerFileArtifactService> m_fileArtifactService;
     PrepMsgCallback m_prepMsg;
     std::function<void(const teamserverapi::CommandResult&)> m_jobResultHandler;
+    Listener::TaskQueueObserver m_jobQueueHandler;
     mutable std::mutex m_commandQueueMutex;
     mutable std::mutex m_sentCommandsMutex;
     mutable std::mutex m_pendingChildStopsMutex;
@@ -112,6 +117,7 @@ private:
 
     mutable std::mutex m_loadedModulesMutex;
     std::unordered_map<std::string, std::unordered_map<std::string, BeaconModuleRecord>> m_loadedModulesByBeacon;
+    std::unordered_set<std::string> m_unknownInventoryBeacons;
     // Server-side recurring module output needs an explicit return route.
     mutable std::mutex m_recurringRoutesMutex;
     std::unordered_map<std::string, std::pair<std::string, std::string>> m_recurringRoutes;

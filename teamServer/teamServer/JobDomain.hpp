@@ -35,6 +35,9 @@ struct JobExecution
     std::string operatorUsername;
     std::string origin;
     std::string resolvedListenerHash;
+    std::string queuePhase;
+    std::int64_t lastDequeuedAt = 0;
+    std::int64_t lastRequeuedAt = 0;
 };
 
 struct JobEvent

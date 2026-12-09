@@ -4,9 +4,11 @@ from __future__ import annotations
 
 from pathlib import Path
 import sys
+import time
 from types import SimpleNamespace
 from unittest import mock
 
+import grpc
 import pytest
 from mcp import Client, StdioServerParameters
 
@@ -53,10 +55,11 @@ class FakeTeamServerClient:
         assert request.command == "help"
         return pb.CommandHelpResponse(status=pb.OK, command="help", help="Help text")
 
-    def listModules(self, session):
-        self.calls.append("ListModules")
+    def getModuleInventory(self, session):
+        self.calls.append("GetModuleInventory")
         assert (session.beacon_hash, session.listener_hash) == ("beacon-1", "listener-1")
-        return [pb.LoadedModule(name="sample", state="loaded")]
+        return pb.ModuleInventoryResponse(inventory_state="known",
+                                          modules=[pb.LoadedModule(name="sample", state="loaded")])
 
     def listJobExecutions(self, after_created_at, after_job_id, page_size):
         self.calls.append("ListJobExecutions")
@@ -161,7 +164,7 @@ async def test_mcp_read_only_tools_use_teamserver_and_bound_results():
     assert factory_calls == [True]
     assert set(fake.calls) == {
         "ListListeners", "ListSessions", "ListSessionHistory", "ListArtifacts",
-        "ListCommands", "GetCommandHelp", "ListModules", "ListJobExecutions",
+        "ListCommands", "GetCommandHelp", "GetModuleInventory", "ListJobExecutions",
         "GetJobExecution", "GetJobOutputChunk",
     }
 
@@ -466,6 +469,63 @@ async def test_mcp_queued_job_reports_stale_route_without_changing_durable_state
     assert result["route_liveness"] == "suspected_lost"
     assert result["proof_age_seconds"] == 2400.0
     assert result["response_outlook"] == "unlikely_while_stale"
+
+
+@pytest.mark.anyio
+async def test_mcp_dequeued_job_timeout_is_diagnostic_not_beacon_receipt():
+    class JobClient:
+        def getJobExecutionRecord(self, job_id):
+            return pb.JobExecutionRecord(
+                job_id=job_id, operation="session_command", state="queued",
+                normalized_input='{"beacon_hash":"beacon","listener_hash":"listener","command":"pwd"}',
+                queue_phase="dequeued", last_dequeued_at=int(time.time() * 1000) - 10000,
+            )
+
+        def listSessions(self):
+            return [pb.Session(beacon_hash="beacon", listener_hash="listener",
+                               state=pb.SESSION_STATE_RUNNING, last_proof_of_life="1")]
+
+    async with Client(build_server(JobClient), raise_exceptions=True) as client:
+        result = (await client.call_tool("get_job", {
+            "job_id": "job-1", "response_timeout_seconds": 1,
+        })).structured_content
+    assert result["state"] == "queued"
+    assert result["queue_phase"] == "dequeued"
+    assert result["delivery_interpretation"] == "left_teamserver_queue_beacon_receipt_unconfirmed"
+    assert result["phase_wait_status"] == "overdue"
+    assert result["response_outlook"] == "pending"
+
+
+@pytest.mark.anyio
+async def test_mcp_module_inventory_unknown_is_not_empty_beacon_attestation():
+    class InventoryClient:
+        def getModuleInventory(self, session):
+            assert session.beacon_hash == "beacon"
+            return pb.ModuleInventoryResponse(inventory_state="unknown")
+
+    async with Client(build_server(InventoryClient), raise_exceptions=True) as client:
+        result = (await client.call_tool("list_modules", {"beacon_hash": "beacon"})).structured_content
+    assert result["modules"] == []
+    assert result["inventory_state"] == "unknown"
+
+
+@pytest.mark.anyio
+async def test_mcp_legacy_teamserver_module_inventory_is_unknown():
+    class Unimplemented(grpc.RpcError):
+        def code(self):
+            return grpc.StatusCode.UNIMPLEMENTED
+
+    class InventoryClient:
+        def getModuleInventory(self, session):
+            raise Unimplemented()
+
+        def listModules(self, session):
+            return [pb.LoadedModule(name="Whoami", state="loaded")]
+
+    async with Client(build_server(InventoryClient), raise_exceptions=True) as client:
+        result = (await client.call_tool("list_modules", {"beacon_hash": "beacon"})).structured_content
+    assert result["modules"][0]["name"] == "Whoami"
+    assert result["inventory_state"] == "unknown"
 
 
 @pytest.mark.anyio

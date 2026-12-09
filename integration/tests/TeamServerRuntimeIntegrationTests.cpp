@@ -287,6 +287,14 @@ void testStagedRuntimeSupportsGrpcAuthenticationAndStableRpc()
     assert(sessionsStatus.ok());
     assert(streamedSessions.empty());
 
+    grpc::ClientContext inventoryContext;
+    inventoryContext.AddMetadata("authorization", "Bearer " + token);
+    teamserverapi::SessionSelector inventorySelector;
+    inventorySelector.set_beacon_hash("unobserved-beacon");
+    teamserverapi::ModuleInventoryResponse inventory;
+    assert(stub->GetModuleInventory(&inventoryContext, inventorySelector, &inventory).ok());
+    assert(inventory.inventory_state() == "unknown" && inventory.modules().empty());
+
     grpc::ClientContext historyContext;
     historyContext.AddMetadata("authorization", "Bearer " + token);
     historyContext.AddMetadata("clientid", "integration-test");

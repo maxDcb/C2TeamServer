@@ -18,6 +18,7 @@ import re
 import secrets
 import stat
 import sys
+import time
 from tempfile import TemporaryDirectory
 from threading import Lock
 from typing import Any, Callable, Sequence
@@ -96,6 +97,9 @@ def _job_record(job: Any) -> dict[str, Any]:
         "operator_username": str(job.operator_username),
         "origin": str(job.origin),
         "resolved_listener_hash": str(job.resolved_listener_hash),
+        "queue_phase": str(getattr(job, "queue_phase", "")),
+        "last_dequeued_at": int(getattr(job, "last_dequeued_at", 0)),
+        "last_requeued_at": int(getattr(job, "last_requeued_at", 0)),
     }
 
 
@@ -309,6 +313,9 @@ def build_server(client_factory: Callable[[], Any], *,
             except AttributeError:
                 return {"mcp_version": MCP_VERSION, "teamserver": None,
                         "message": "Client protocol bindings do not expose GetServerInfo; update the bindings."}
+            except AttributeError:
+                modules = list(grpc_client.listModules(session))
+                inventory_state = "unknown"
             except grpc.RpcError as error:
                 if error.code() != grpc.StatusCode.UNIMPLEMENTED:
                     raise
@@ -882,7 +889,7 @@ def build_server(client_factory: Callable[[], Any], *,
     @server.tool(annotations=READ_ONLY)
     def list_modules(beacon_hash: str, listener_hash: str = "", offset: int = 0,
                      limit: int = 50) -> dict[str, Any]:
-        """List modules for a beacon, optionally filtering to one listener route."""
+        """List tracked modules. inventory_state=unknown means the beacon predates this TeamServer process; an empty list does not prove that no modules are loaded."""
         if not beacon_hash:
             raise ToolError("beacon_hash is required.")
         _validate_page(offset, limit)
@@ -891,7 +898,15 @@ def build_server(client_factory: Callable[[], Any], *,
             session = TeamServerApi_pb2.SessionSelector(
                 beacon_hash=beacon_hash, listener_hash=listener_hash,
             )
-            modules = list(grpc_client.listModules(session))
+            try:
+                inventory = grpc_client.getModuleInventory(session)
+                modules = inventory.modules
+                inventory_state = str(inventory.inventory_state) or "unknown"
+            except grpc.RpcError as error:
+                if error.code() != grpc.StatusCode.UNIMPLEMENTED:
+                    raise
+                modules = list(grpc_client.listModules(session))
+                inventory_state = "unknown"
             records = [{
                 "beacon_hash": str(item.session.beacon_hash),
                 "listener_hash": str(item.session.listener_hash),
@@ -901,7 +916,8 @@ def build_server(client_factory: Callable[[], Any], *,
                 "updated_at": str(item.updated_at),
                 "load_count": int(item.load_count),
             } for item in modules]
-            return _page(records, offset, limit, "modules")
+            return {**_page(records, offset, limit, "modules"),
+                    "inventory_state": inventory_state}
         return read(fetch)
 
     @server.tool(annotations=READ_ONLY)
@@ -921,18 +937,39 @@ def build_server(client_factory: Callable[[], Any], *,
         return read(fetch)
 
     @server.tool(annotations=READ_ONLY)
-    def get_job(job_id: str, stale_after_seconds: int = 30) -> dict[str, Any]:
-        """Read a job; queued session commands show when a missing beacon makes a reply unlikely. A queued task can be cancelled only before delivery. succeeded means a response arrived, not that its output reports success."""
+    def get_job(job_id: str, stale_after_seconds: int = 30,
+                response_timeout_seconds: int = 120) -> dict[str, Any]:
+        """Read durable job and queue stage. dequeued means the task left the server queue, never proof of beacon receipt. A response timeout is diagnostic, not terminal; late replies remain possible. succeeded means a response arrived, not that its output reports success."""
         if not isinstance(job_id, str) or not job_id.strip() \
                 or isinstance(stale_after_seconds, bool) or not isinstance(stale_after_seconds, int) \
-                or not 1 <= stale_after_seconds <= 86400:
-            raise ToolError("job_id and stale_after_seconds between 1 and 86400 are required.")
+                or not 1 <= stale_after_seconds <= 86400 \
+                or isinstance(response_timeout_seconds, bool) or not isinstance(response_timeout_seconds, int) \
+                or not 1 <= response_timeout_seconds <= 86400:
+            raise ToolError("job_id, stale_after_seconds and response_timeout_seconds between 1 and 86400 are required.")
 
         def fetch(grpc_client: Any) -> dict[str, Any]:
             job = grpc_client.getJobExecutionRecord(job_id.strip())
             result = _job_record(job)
             if job.state != "queued" or job.operation != "session_command":
                 return result
+            now_ms = int(time.time() * 1000)
+            queue_phase = result["queue_phase"]
+            if queue_phase == "server_queue":
+                since_ms = int(result["last_requeued_at"] or job.queued_at)
+                result["delivery_interpretation"] = "still_in_teamserver_queue"
+            elif queue_phase == "dequeued":
+                since_ms = int(result["last_dequeued_at"])
+                result["delivery_interpretation"] = "left_teamserver_queue_beacon_receipt_unconfirmed"
+            else:
+                since_ms = 0
+                result["delivery_interpretation"] = "queue_stage_unknown"
+            if since_ms > 0:
+                wait_seconds = max(0.0, (now_ms - since_ms) / 1000)
+                result["phase_age_seconds"] = round(wait_seconds, 3)
+                result["phase_wait_status"] = (
+                    "overdue" if wait_seconds > response_timeout_seconds else "within_timeout")
+            else:
+                result["phase_wait_status"] = "unknown"
             try:
                 route = json.loads(job.normalized_input)
                 beacon_hash = route["beacon_hash"]

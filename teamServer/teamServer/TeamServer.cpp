@@ -101,6 +101,9 @@ void copyJob(const JobExecution& job, teamserverapi::JobExecutionRecord* respons
     response->set_operator_username(job.operatorUsername);
     response->set_origin(job.origin);
     response->set_resolved_listener_hash(job.resolvedListenerHash);
+    response->set_queue_phase(job.queuePhase);
+    response->set_last_dequeued_at(job.lastDequeuedAt);
+    response->set_last_requeued_at(job.lastRequeuedAt);
 }
 
 grpc::Status jobStatus(const JobError& error)
@@ -208,6 +211,12 @@ TeamServer::TeamServer(const nlohmann::json& config)
         { return this->prepMsg(input, c2Message, isWindows, windowsArch); },
         &m_listenersMutex);
     m_jobRepository = std::make_shared<SqliteJobRepository>(runtimeConfig.jobDatabasePath);
+    {
+        std::vector<std::string> previousBeacons;
+        for (const auto& session : m_jobRepository->listSessions())
+            previousBeacons.push_back(session.beacon_hash());
+        m_listenerSessionService->markInventoryUnknownForBeacons(previousBeacons);
+    }
     m_jobRepository->syncSessions({});
     const std::size_t recovered = m_jobRepository->recoverInFlight();
     if (recovered)
@@ -261,6 +270,12 @@ TeamServer::TeamServer(const nlohmann::json& config)
                 throw;
             m_logger->warn("Ignored late or untracked command result {}: {}", result.command_id(), error.what());
         }
+    });
+    std::weak_ptr<SqliteJobRepository> weakJobRepository = m_jobRepository;
+    m_listenerSessionService->setJobQueueHandler([weakJobRepository](const std::string& commandId, bool inServerQueue)
+    {
+        if (const auto repository = weakJobRepository.lock())
+            repository->recordQueuePresence(commandId, inServerQueue);
     });
     m_listenerArtifactService = std::make_unique<TeamServerListenerArtifactService>(
         m_logger,
@@ -703,6 +718,22 @@ grpc::Status TeamServer::GetJobExecution(grpc::ServerContext* context, const tea
     try { copyJob(m_jobApplication->get(request->job_id()), response, m_jobApplication->outputPreviewBytes()); }
     catch (const JobError& error) { return jobStatus(error); }
     return grpc::Status::OK;
+}
+
+grpc::Status TeamServer::GetModuleInventory(grpc::ServerContext* context,
+    const teamserverapi::SessionSelector* session, teamserverapi::ModuleInventoryResponse* response)
+{
+    auto authStatus = ensureAuthenticated(context);
+    if (!authStatus.ok()) return authStatus;
+    if (session->beacon_hash().empty())
+        return {grpc::StatusCode::INVALID_ARGUMENT, "beacon_hash is required."};
+    response->set_inventory_state(m_listenerSessionService->moduleInventoryState(session->beacon_hash()));
+    return m_listenerSessionService->streamModulesForSession(*session,
+        [&](const teamserverapi::LoadedModule& module)
+        {
+            response->add_modules()->CopyFrom(module);
+            return true;
+        });
 }
 
 grpc::Status TeamServer::CancelJobExecution(grpc::ServerContext* context,
