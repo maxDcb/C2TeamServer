@@ -868,9 +868,11 @@ void testDurableSessionCommandBridge()
             request.set_command_id(job.jobId);
             request.set_command("whoami");
             request.mutable_session()->set_beacon_hash("ABCDEFGH12345678ABCDEFGH12345678");
-            request.mutable_session()->set_listener_hash("listener-primary");
+            request.mutable_session()->set_listener_hash("stale-listener");
             teamserverapi::CommandAck ack;
             service.sendSessionCommand(request, &ack);
+            if (ack.status() == teamserverapi::OK)
+                repository->recordResolvedRoute(job.jobId, ack.resolved_listener_hash());
             return ack.status() == teamserverapi::OK ? std::string{} : ack.message();
         });
     service.setJobResultHandler([&](const teamserverapi::CommandResult& result)
@@ -880,15 +882,20 @@ void testDurableSessionCommandBridge()
     });
 
     const auto queued = application->submit("job-bridge-1", "session_command",
-        R"({"command":"whoami","beacon_hash":"ABCDEFGH12345678ABCDEFGH12345678","listener_hash":"listener-primary"})");
-    requireBridge(queued.state == "queued", "Session job was not queued");
+        R"({"command":"whoami","beacon_hash":"ABCDEFGH12345678ABCDEFGH12345678","listener_hash":"stale-listener"})");
+    requireBridge(queued.state == "queued" && queued.resolvedListenerHash == "listener-primary",
+        "Session job omitted its durable resolved route");
     auto task = listener->getTask("ABCDEFGH12345678ABCDEFGH12345678");
     requireBridge(task.uuid() == "job-bridge-1", "Beacon task lost its job ID");
+    requireBridge(!service.cancelQueuedCommand("job-bridge-1", "ABCDEFGH12345678ABCDEFGH12345678"),
+        "Delivered task was incorrectly cancelled");
     task.set_returnvalue(std::string("A\0\xff", 3));
     requireBridge(listener->addTaskResult(task, "ABCDEFGH12345678ABCDEFGH12345678"), "Could not enqueue beacon result");
     service.handleCmdResponse();
     const auto completed = application->get("job-bridge-1");
     requireBridge(completed.state == "succeeded", "Session job did not complete");
+    requireBridge(completed.resolvedListenerHash == "listener-primary",
+        "Completed job lost its resolved route");
     requireBridge(completed.outputInline == std::string("A\0\xff", 3), "Beacon result bytes changed");
     const auto events = application->events(0, {}, 10);
     requireBridge(events.size() == 3, "Session job event count incorrect");
@@ -1037,6 +1044,8 @@ void testStaleListenerRouteUsesUniqueActiveSession()
     teamserverapi::CommandAck response;
     requireRoute(service.sendSessionCommand(command, &response).ok(), "Rerouted command RPC failed");
     requireRoute(response.status() == teamserverapi::OK, "Rerouted command was rejected");
+    requireRoute(response.resolved_listener_hash() == "current-listener",
+        "Rerouted acknowledgement omitted the actual listener");
     requireRoute(sentCommands.size() == 1 && sentCommands[0].listenerHash == "current-listener",
         "Rerouted command recorded the stale listener");
     requireRoute(current->getTask(beaconHash).uuid() == "rerouted-command",
@@ -1093,6 +1102,7 @@ void testBeaconPrimaryRouteAndQueuedCancellation()
     command.set_command_id("queued-command");
     teamserverapi::CommandAck ack;
     if (!service.sendSessionCommand(command, &ack).ok() || ack.status() != teamserverapi::OK
+        || ack.resolved_listener_hash() != "current-listener"
         || sentCommands.size() != 1 || sentCommands[0].listenerHash != "current-listener")
         throw std::runtime_error("Beacon-only command did not resolve its unique route");
     if (!service.cancelQueuedCommand("queued-command", beaconHash)

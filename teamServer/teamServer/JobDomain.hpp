@@ -34,6 +34,7 @@ struct JobExecution
     std::int64_t outputSize = 0;
     std::string operatorUsername;
     std::string origin;
+    std::string resolvedListenerHash;
 };
 
 struct JobEvent

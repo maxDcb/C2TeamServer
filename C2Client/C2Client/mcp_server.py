@@ -95,6 +95,7 @@ def _job_record(job: Any) -> dict[str, Any]:
         "output_size": int(job.output_size),
         "operator_username": str(job.operator_username),
         "origin": str(job.origin),
+        "resolved_listener_hash": str(job.resolved_listener_hash),
     }
 
 
@@ -427,7 +428,8 @@ def build_server(client_factory: Callable[[], Any], *,
                 job_id=job_id or None, origin="mcp",
             )
             return {"job_id": outcome.job_id, "state": outcome.state,
-                    "listener_hash_hint": listener_hash.strip()}
+                    "listener_hash_hint": listener_hash.strip(),
+                    "resolved_listener_hash": outcome.resolved_listener_hash}
         return read(submit)
 
     @server.tool(annotations=COMMAND)
@@ -934,17 +936,19 @@ def build_server(client_factory: Callable[[], Any], *,
             try:
                 route = json.loads(job.normalized_input)
                 beacon_hash = route["beacon_hash"]
-                listener_hash = route.get("listener_hash", "")
+                listener_hash = str(job.resolved_listener_hash) or route.get("listener_hash", "")
             except (ValueError, KeyError, TypeError):
                 result["response_outlook"] = "unknown"
                 return result
             candidates = [item for item in TeamServerOperations(grpc_client).list_sessions()
                           if item.beacon_hash == beacon_hash]
             session = next((item for item in candidates if item.listener_hash == listener_hash), None)
-            if session is None and len(candidates) == 1:
+            if session is None and not job.resolved_listener_hash and len(candidates) == 1:
                 session = candidates[0]
             if session is None:
-                result["response_outlook"] = "route_ambiguous" if candidates else "route_missing"
+                result["response_outlook"] = (
+                    "route_changed" if job.resolved_listener_hash and candidates
+                    else "route_ambiguous" if candidates else "route_missing")
                 return result
             health = _session_record(session, stale_after_seconds)
             result["listener_hash_observed"] = str(session.listener_hash)

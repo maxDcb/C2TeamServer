@@ -100,6 +100,7 @@ void copyJob(const JobExecution& job, teamserverapi::JobExecutionRecord* respons
     response->set_output_size(job.outputSize);
     response->set_operator_username(job.operatorUsername);
     response->set_origin(job.origin);
+    response->set_resolved_listener_hash(job.resolvedListenerHash);
 }
 
 grpc::Status jobStatus(const JobError& error)
@@ -224,6 +225,8 @@ TeamServer::TeamServer(const nlohmann::json& config)
             teamserverapi::CommandAck ack;
             const auto status = m_listenerSessionService->sendSessionCommand(command, &ack);
             if (!status.ok()) return status.error_message();
+            if (ack.status() == teamserverapi::OK)
+                m_jobRepository->recordResolvedRoute(job.jobId, ack.resolved_listener_hash());
             return ack.status() == teamserverapi::OK ? std::string{} : ack.message();
         },
         [this](const JobExecution& job) -> TeamServerOperationResult

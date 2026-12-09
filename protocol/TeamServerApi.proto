@@ -383,6 +383,8 @@ message CommandAck
   Status status = 1;
   string command_id = 2;
   string message = 3;
+  // Listener that actually accepted the task after route resolution.
+  string resolved_listener_hash = 4;
 }
 
 
@@ -432,6 +434,8 @@ message JobExecutionRecord
   int64 output_size = 12;
   string operator_username = 13;
   string origin = 14;
+  // Listener used to enqueue a session task; empty for other operations or failed dispatch.
+  string resolved_listener_hash = 15;
 }
 
 message GetJobOutputChunkRequest

@@ -118,10 +118,11 @@ JobExecution readJob(sqlite3_stmt* statement)
     job.outputSize = sqlite3_column_int64(statement, 11);
     job.operatorUsername = columnString(statement, 12);
     job.origin = columnString(statement, 13);
+    job.resolvedListenerHash = columnString(statement, 14);
     return job;
 }
 
-constexpr const char* JobColumns = "job_id,operation,normalized_input,request_hash,state,created_at,queued_at,completed_at,error_code,error_message,output_inline,output_size,operator_username,origin";
+constexpr const char* JobColumns = "job_id,operation,normalized_input,request_hash,state,created_at,queued_at,completed_at,error_code,error_message,output_inline,output_size,operator_username,origin,resolved_listener_hash";
 
 void addEvent(sqlite3* db, const std::string& jobId, const std::string& state)
 {
@@ -189,7 +190,7 @@ SqliteJobRepository::SqliteJobRepository(const std::string& path)
             if (version.step() != SQLITE_ROW) fail(m_db, "Read schema version");
             return sqlite3_column_int64(version.get(), 0);
         }();
-        if (currentVersion > 4)
+        if (currentVersion > 5)
             throw JobError(JobErrorCode::storage, "Database schema is newer than this server.");
         if (currentVersion == 0)
         {
@@ -263,6 +264,18 @@ SqliteJobRepository::SqliteJobRepository(const std::string& path)
             record.integer(1, nowMillis());
             record.step();
         }
+        if (currentVersion < 5)
+        {
+            bool hasResolvedRoute = false;
+            Statement columns(m_db, "PRAGMA table_info(job_executions)");
+            while (columns.step() == SQLITE_ROW)
+                hasResolvedRoute = hasResolvedRoute || columnString(columns.get(), 1) == "resolved_listener_hash";
+            if (!hasResolvedRoute)
+                run(m_db, "ALTER TABLE job_executions ADD COLUMN resolved_listener_hash TEXT NOT NULL DEFAULT ''");
+            Statement record(m_db, "INSERT INTO schema_migrations(version,applied_at) VALUES(5,?)");
+            record.integer(1, nowMillis());
+            record.step();
+        }
         migration.commit();
         run(m_db, "PRAGMA foreign_keys=ON");
         if (pragma("PRAGMA foreign_keys") != "1")
@@ -290,7 +303,7 @@ void SqliteJobRepository::execute(const char* sql) { run(m_db, sql); }
 
 JobExecution SqliteJobRepository::getUnlocked(const std::string& jobId)
 {
-    Statement query(m_db, "SELECT job_id,operation,normalized_input,request_hash,state,created_at,queued_at,completed_at,error_code,error_message,output_inline,output_size,operator_username,origin FROM job_executions WHERE job_id=?");
+    Statement query(m_db, (std::string("SELECT ") + JobColumns + " FROM job_executions WHERE job_id=?").c_str());
     query.text(1, jobId);
     if (query.step() != SQLITE_ROW)
         throw JobError(JobErrorCode::not_found, "Job not found.");
@@ -301,6 +314,31 @@ JobExecution SqliteJobRepository::get(const std::string& jobId)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
     return getUnlocked(jobId);
+}
+
+JobExecution SqliteJobRepository::recordResolvedRoute(const std::string& jobId, const std::string& listenerHash)
+{
+    if (listenerHash.empty())
+        throw JobError(JobErrorCode::invalid_argument, "A resolved listener hash is required.");
+    std::lock_guard<std::mutex> lock(m_mutex);
+    Transaction transaction(m_db);
+    Statement update(m_db, "UPDATE job_executions SET resolved_listener_hash=? "
+        "WHERE job_id=? AND operation='session_command' AND "
+        "(resolved_listener_hash='' OR resolved_listener_hash=?)");
+    update.text(1, listenerHash);
+    update.text(2, jobId);
+    update.text(3, listenerHash);
+    update.step();
+    if (sqlite3_changes(m_db) != 1)
+    {
+        const auto job = getUnlocked(jobId);
+        throw JobError(JobErrorCode::invalid_transition,
+            job.operation != "session_command" ? "Only session jobs have a resolved route."
+                : "Resolved job route cannot be changed.");
+    }
+    auto result = getUnlocked(jobId);
+    transaction.commit();
+    return result;
 }
 
 JobOutputChunk SqliteJobRepository::outputChunk(const std::string& jobId,
@@ -346,7 +384,7 @@ std::pair<JobExecution, bool> SqliteJobRepository::create(const JobExecution& ex
 JobListPage SqliteJobRepository::list(std::int64_t afterCreatedAt, const std::string& afterJobId, std::size_t limit)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
-    Statement query(m_db, "SELECT job_id,operation,normalized_input,request_hash,state,created_at,queued_at,completed_at,error_code,error_message,output_inline,output_size,operator_username,origin FROM job_executions WHERE (created_at>? OR (created_at=? AND job_id>?)) ORDER BY created_at,job_id LIMIT ?");
+    Statement query(m_db, (std::string("SELECT ") + JobColumns + " FROM job_executions WHERE (created_at>? OR (created_at=? AND job_id>?)) ORDER BY created_at,job_id LIMIT ?").c_str());
     query.integer(1, afterCreatedAt);
     query.integer(2, afterCreatedAt);
     query.text(3, afterJobId);

@@ -20,6 +20,7 @@ class OperationOutcome:
     job_id: str
     state: str
     output: str
+    resolved_listener_hash: str = ""
 
     @property
     def ok(self) -> bool:
@@ -36,7 +37,8 @@ def _outcome(job: Any) -> OperationOutcome:
         output = bytes(job.output_inline).decode("utf-8", "replace")
     else:
         output = str(job.error_message or "Operation outcome is not available yet.")
-    return OperationOutcome(str(job.job_id), state, output)
+    return OperationOutcome(str(job.job_id), state, output,
+                            str(getattr(job, "resolved_listener_hash", "")))
 
 
 class TeamServerOperations:

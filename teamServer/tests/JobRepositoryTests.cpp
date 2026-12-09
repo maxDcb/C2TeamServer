@@ -263,6 +263,29 @@ void testCancelQueuedSessionJob()
     require(repository->recoverInFlight() == 0, "Cancelled job was recovered as in-flight");
 }
 
+void testResolvedRouteSurvivesCancellationAndReopen()
+{
+    TempDb temp;
+    {
+        auto repository = std::make_shared<SqliteJobRepository>(temp.path());
+        JobApplicationService application(repository, 65536, [](const JobExecution&) { return std::string{}; });
+        const auto queued = application.submit("rerouted-job", "session_command",
+            R"({"beacon_hash":"beacon","listener_hash":"stale-route","command":"whoami"})");
+        require(queued.resolvedListenerHash.empty(), "Request hint was mistaken for a resolved route");
+        const auto routed = repository->recordResolvedRoute("rerouted-job", "active-route");
+        require(routed.resolvedListenerHash == "active-route", "Resolved route was not stored");
+        require(repository->list(0, "", 10).jobs.front().resolvedListenerHash == "active-route",
+            "Job list omitted the resolved route");
+        expectError([&] { repository->recordResolvedRoute("rerouted-job", "other-route"); },
+            JobErrorCode::invalid_transition);
+        require(application.cancel("rerouted-job").resolvedListenerHash == "active-route",
+            "Cancellation lost the route used for the queued task");
+    }
+    SqliteJobRepository reopened(temp.path());
+    require(reopened.get("rerouted-job").resolvedListenerHash == "active-route",
+        "Resolved route was not durable after restart");
+}
+
 void testVersionThreeJobMigrationPreservesEvents()
 {
     TempDb temp;
@@ -286,11 +309,13 @@ void testVersionThreeJobMigrationPreservesEvents()
         "created_at INTEGER NOT NULL, queued_at INTEGER, completed_at INTEGER,"
         "error_code TEXT, error_message TEXT, output_inline BLOB, output_size INTEGER NOT NULL DEFAULT 0,"
         "operator_username TEXT NOT NULL DEFAULT '', origin TEXT NOT NULL DEFAULT '');"
-        "INSERT INTO job_executions_old SELECT * FROM job_executions;"
+        "INSERT INTO job_executions_old SELECT job_id,operation,normalized_input,request_hash,"
+        "state,created_at,queued_at,completed_at,error_code,error_message,output_inline,"
+        "output_size,operator_username,origin FROM job_executions;"
         "DROP TABLE job_executions;"
         "ALTER TABLE job_executions_old RENAME TO job_executions;"
         "CREATE INDEX idx_job_executions_created ON job_executions(created_at,job_id);"
-        "DELETE FROM schema_migrations WHERE version=4; COMMIT;",
+        "DELETE FROM schema_migrations WHERE version>=4; COMMIT;",
         nullptr, nullptr, &error);
     sqlite3_close_v2(db);
     require(downgrade == SQLITE_OK, "Simulate version three schema failed");
@@ -333,7 +358,7 @@ void testAtomicityAndStartupFailures()
         SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr) == SQLITE_OK, "Open future SQLite failed");
     require(sqlite3_exec(futureDb,
         "CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);"
-        "INSERT INTO schema_migrations(version,applied_at) VALUES(5,1);",
+        "INSERT INTO schema_migrations(version,applied_at) VALUES(6,1);",
         nullptr, nullptr, &error) == SQLITE_OK, "Create future schema failed");
     sqlite3_close_v2(futureDb);
     expectError([&] { SqliteJobRepository invalid(future.string()); }, JobErrorCode::storage);
@@ -351,6 +376,7 @@ int main()
         testTransitionsAndCursor();
         testOutputLimitAndConcurrency();
         testCancelQueuedSessionJob();
+        testResolvedRouteSurvivesCancellationAndReopen();
         testVersionThreeJobMigrationPreservesEvents();
         testAtomicityAndStartupFailures();
     }

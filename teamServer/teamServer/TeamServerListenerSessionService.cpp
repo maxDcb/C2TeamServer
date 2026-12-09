@@ -1333,6 +1333,7 @@ grpc::Status TeamServerListenerSessionService::sendSessionCommand(const teamserv
         }
 
         response->set_status(teamserverapi::OK);
+        response->set_resolved_listener_hash(listenerHash);
         m_logger->trace("SendSessionCommand end");
         return grpc::Status::OK;
     }

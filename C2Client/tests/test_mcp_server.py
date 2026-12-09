@@ -490,6 +490,56 @@ async def test_mcp_queued_job_without_listener_hint_uses_unique_beacon_route():
 
 
 @pytest.mark.anyio
+async def test_mcp_job_uses_durable_route_and_does_not_call_late_proof_death():
+    class JobClient:
+        proof_age = "2400"
+
+        def getJobExecutionRecord(self, job_id):
+            return pb.JobExecutionRecord(
+                job_id=job_id, operation="session_command", state="queued",
+                normalized_input='{"beacon_hash":"beacon","listener_hash":"old-hint","command":"whoami"}',
+                resolved_listener_hash="actual-route",
+            )
+
+        def listSessions(self):
+            return [pb.Session(beacon_hash="beacon", listener_hash="actual-route",
+                               state=pb.SESSION_STATE_RUNNING,
+                               last_proof_of_life=self.proof_age)]
+
+    fake = JobClient()
+    async with Client(build_server(lambda: fake), raise_exceptions=True) as client:
+        stale = (await client.call_tool("get_job", {"job_id": "job-1"})).structured_content
+        fake.proof_age = "1"
+        responsive = (await client.call_tool("get_job", {"job_id": "job-1"})).structured_content
+    assert stale["resolved_listener_hash"] == "actual-route"
+    assert stale["state"] == "queued" and stale["route_liveness"] == "suspected_lost"
+    assert stale["response_outlook"] == "unlikely_while_stale"
+    assert responsive["state"] == "queued" and responsive["route_liveness"] == "responsive"
+    assert responsive["response_outlook"] == "pending"
+
+
+@pytest.mark.anyio
+async def test_mcp_job_does_not_replace_missing_durable_route_with_current_route():
+    class JobClient:
+        def getJobExecutionRecord(self, job_id):
+            return pb.JobExecutionRecord(
+                job_id=job_id, operation="session_command", state="queued",
+                normalized_input='{"beacon_hash":"beacon","listener_hash":"old-hint","command":"pwd"}',
+                resolved_listener_hash="original-route",
+            )
+
+        def listSessions(self):
+            return [pb.Session(beacon_hash="beacon", listener_hash="new-route",
+                               state=pb.SESSION_STATE_RUNNING, last_proof_of_life="1")]
+
+    async with Client(build_server(JobClient), raise_exceptions=True) as client:
+        result = (await client.call_tool("get_job", {"job_id": "job-1"})).structured_content
+    assert result["resolved_listener_hash"] == "original-route"
+    assert result["response_outlook"] == "route_changed"
+    assert "listener_hash_observed" not in result
+
+
+@pytest.mark.anyio
 async def test_mcp_add_and_stop_listener_return_teamserver_ack_without_secret():
     class ListenerClient:
         available_listener_types = ("http", "https", "tcp", "dns", "github")
@@ -1075,7 +1125,8 @@ async def test_mcp_send_session_command_returns_receipt_without_loading_output()
         def sendSessionCommandRecord(self, request, *, origin):
             self.submissions.append((request, origin))
             return pb.JobExecutionRecord(job_id=request.command_id, operation="session_command",
-                                         state="outcome_unknown", output_size=1000000)
+                                         state="outcome_unknown", output_size=1000000,
+                                         resolved_listener_hash="actual-route")
 
         def getJobOutputChunk(self, *_args):
             pytest.fail("submission must not download job output")
@@ -1088,7 +1139,7 @@ async def test_mcp_send_session_command_returns_receipt_without_loading_output()
         })).structured_content
 
     assert receipt == {"job_id": "harness-command-1", "state": "outcome_unknown",
-                       "listener_hash_hint": "listener-1"}
+                       "listener_hash_hint": "listener-1", "resolved_listener_hash": "actual-route"}
     assert len(fake.submissions) == 1
     request, origin = fake.submissions[0]
     assert (request.command_id, request.session.beacon_hash, request.session.listener_hash,
@@ -1115,7 +1166,7 @@ async def test_mcp_send_session_command_preserves_job_id_when_outcome_is_uncerta
         })).structured_content
 
     assert receipt == {"job_id": "harness-command-2", "state": "outcome_unknown",
-                       "listener_hash_hint": "listener-1"}
+                       "listener_hash_hint": "listener-1", "resolved_listener_hash": ""}
 
 
 @pytest.mark.anyio
@@ -1141,7 +1192,8 @@ async def test_mcp_beacon_only_route_and_queued_cancellation():
         })).structured_content
         cancelled = (await client.call_tool("cancel_job", {"job_id": "queued-job"})).structured_content
 
-    assert receipt == {"job_id": "queued-job", "state": "queued", "listener_hash_hint": ""}
+    assert receipt == {"job_id": "queued-job", "state": "queued", "listener_hash_hint": "",
+                       "resolved_listener_hash": ""}
     assert fake.submission.session.beacon_hash == "beacon-1"
     assert fake.submission.session.listener_hash == ""
     assert cancelled["state"] == "cancelled"
