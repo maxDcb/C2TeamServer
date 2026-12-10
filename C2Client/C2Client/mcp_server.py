@@ -807,7 +807,7 @@ def build_server(client_factory: Callable[[], Any], *,
 
     @server.tool(annotations=COMMAND)
     def delete_artifact(artifact_id: str) -> dict[str, Any]:
-        """Delete an artifact by exact catalog ID."""
+        """Delete a generated, hosted, uploaded, or installed tool artifact by exact catalog ID."""
         if not isinstance(artifact_id, str) or not artifact_id.strip():
             raise ToolError("artifact_id is required.")
 

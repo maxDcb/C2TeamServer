@@ -66,7 +66,7 @@ class C2ArtifactDeleteTool:
     grpc_client: Any
 
     name = "deleteC2Artifact"
-    description = "Delete a generated, hosted, or operator-uploaded TeamServer artifact by ID."
+    description = "Delete a generated, hosted, uploaded, or installed tool artifact by exact ID."
 
     def schema(self) -> LLMToolDefinition:
         return build_tool_definition(name=self.name, description=self.description, parameters={

@@ -109,6 +109,16 @@ def default_discovery_request(kind: GeneratorKind, *, clone_missing: bool = True
     if not isinstance(kind, GeneratorKind):
         raise InvalidDiscoveryRequest("kind must be dropper or shellcode.")
     root = Path(__file__).parent
+    # Installed releases keep the complete generator checkout beside the venv.
+    # A non-editable Python install may contain just the generator .py files,
+    # so prefer the release checkout for both the UI and the stdio MCP server.
+    protocol_root = env_path("C2_PROTOCOL_PYTHON_ROOT")
+    candidates = ([protocol_root / "C2Client"] if protocol_root is not None else [])
+    candidates.append(Path(sys.prefix).parent / "app" / "C2Client")
+    for candidate in candidates:
+        if (candidate / "DropperModules.conf").is_file() and (candidate / "DropperModules").is_dir():
+            root = candidate
+            break
     if kind is GeneratorKind.DROPPER:
         directory_key, configuration_key = "C2_DROPPER_MODULES_DIR", "C2_DROPPER_MODULES_CONF"
         default_directory, default_configuration = "DropperModules", "DropperModules.conf"

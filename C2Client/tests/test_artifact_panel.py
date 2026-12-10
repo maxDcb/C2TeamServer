@@ -186,6 +186,7 @@ def test_artifacts_panel_lists_filters_and_copies_id(qtbot):
     assert panel.archFilter.findText("any") == -1
     assert panel.runtimeFilter.findText("any") == -1
     assert panel.isDeletableArtifact(SimpleNamespace(category="hosted", scope="generated"))
+    assert panel.isDeletableArtifact(SimpleNamespace(category="tool", scope="server"))
     assert panel.artifactTable.rowCount() == 4
     assert panel.artifactTable.item(0, 0).text() == "module"
     assert panel.artifactTable.item(0, 1).text() == "winmod64.dll"

@@ -129,6 +129,54 @@ def test_default_request_resolves_configured_paths(monkeypatch, tmp_path):
         default_discovery_request("dropper")
 
 
+def test_default_request_prefers_complete_release_checkout_for_both_callers(monkeypatch, tmp_path):
+    release_package = tmp_path / "client" / "app" / "C2Client"
+    (release_package / "DropperModules").mkdir(parents=True)
+    (release_package / "ShellCodeModules").mkdir()
+    fixture = release_package / "DropperModules" / "ReleaseResourceFixture"
+    fixture.mkdir()
+    (fixture / "ReleaseResourceFixture.py").write_text(
+        "from pathlib import Path\nTEMPLATE = (Path(__file__).parent / 'resource.template').read_text()\n",
+        encoding="utf-8")
+    (fixture / "resource.template").write_text("complete checkout", encoding="utf-8")
+    (release_package / "DropperModules.conf").write_text("", encoding="utf-8")
+    (release_package / "ShellCodeModules.conf").write_text("", encoding="utf-8")
+    monkeypatch.setattr(sys, "prefix", str(tmp_path / "client" / ".venv"))
+    for key in ("C2_DROPPER_MODULES_DIR", "C2_DROPPER_MODULES_CONF",
+                "C2_SHELLCODE_MODULES_DIR", "C2_SHELLCODE_MODULES_CONF",
+                "C2_PROTOCOL_PYTHON_ROOT"):
+        monkeypatch.delenv(key, raising=False)
+
+    for kind, name in ((GeneratorKind.DROPPER, "DropperModules"),
+                       (GeneratorKind.SHELLCODE, "ShellCodeModules")):
+        request = default_discovery_request(kind, clone_missing=False)
+        assert request.directory == release_package / name
+        assert request.configuration == release_package / f"{name}.conf"
+    try:
+        result = ModuleDiscoveryService().discover(
+            default_discovery_request(GeneratorKind.DROPPER, clone_missing=False))
+        assert result.errors == ()
+        assert result.modules[0].TEMPLATE == "complete checkout"
+    finally:
+        sys.modules.pop("ReleaseResourceFixture", None)
+        sys.path.remove(str(fixture))
+
+
+def test_default_request_uses_configured_client_bundle_from_other_venv(monkeypatch, tmp_path):
+    bundle = tmp_path / "release" / "Client"
+    package = bundle / "C2Client"
+    (package / "DropperModules").mkdir(parents=True)
+    (package / "DropperModules.conf").write_text("", encoding="utf-8")
+    monkeypatch.setattr(sys, "prefix", str(tmp_path / "unrelated-venv"))
+    monkeypatch.setenv("C2_PROTOCOL_PYTHON_ROOT", str(bundle))
+    monkeypatch.delenv("C2_DROPPER_MODULES_DIR", raising=False)
+    monkeypatch.delenv("C2_DROPPER_MODULES_CONF", raising=False)
+
+    request = default_discovery_request(GeneratorKind.DROPPER, clone_missing=False)
+    assert request.directory == package / "DropperModules"
+    assert request.configuration == package / "DropperModules.conf"
+
+
 def test_service_import_does_not_load_pyqt_or_git_or_touch_filesystem():
     package_root = Path(__file__).resolve().parents[1]
     script = """

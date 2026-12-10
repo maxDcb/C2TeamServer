@@ -140,6 +140,7 @@ The Artifacts tab is the operational view for the catalog:
 - download writes the selected artifact to the client machine
 - generated sidecar-backed artifacts can be deleted
 - hosted files are visible through the `hosted` category and can be deleted
+- tool files are deletable by exact catalog ID, including bundled tools; verify the name and hash first
 
 The Terminal `Host` command works from catalog artifacts, not local client
 files:

@@ -369,6 +369,28 @@ void testCatalogDeletesUploadedArtifacts()
     assert(catalog.listArtifacts(query).empty());
 }
 
+void testCatalogDeletesToolArtifactsByExactId()
+{
+    ScopedPath tempRoot(makeTempDirectory("tool-delete"));
+    TeamServerRuntimeConfig runtimeConfig = makeRuntimeConfig(tempRoot.path());
+    const fs::path toolPath = fs::path(runtimeConfig.toolsDirectoryPath) / "Any" / "any" / "SkillMarker.exe";
+    writeFile(toolPath, "tool-bytes");
+
+    TeamServerArtifactCatalog catalog(runtimeConfig);
+    TeamServerArtifactQuery query;
+    query.category = "tool";
+    const std::vector<TeamServerArtifactRecord> tools = catalog.listArtifacts(query);
+    assert(tools.size() == 1);
+    std::string message;
+    assert(!catalog.deleteGeneratedArtifact("wrong-id", message));
+    assert(fs::exists(toolPath));
+    assert(catalog.deleteGeneratedArtifact(tools[0].artifactId, message));
+    assert(message == "Tool artifact deleted.");
+    assert(!fs::exists(toolPath));
+    assert(catalog.listArtifacts(query).empty());
+    assert(!catalog.deleteGeneratedArtifact(tools[0].artifactId, message));
+}
+
 void testArtifactServiceStreamsPublicMetadataOnly()
 {
     ScopedPath tempRoot(makeTempDirectory("service"));
@@ -498,6 +520,7 @@ int main()
     testCatalogIndexesAndDeletesGeneratedArtifacts();
     testCatalogDeletesHostedArtifacts();
     testCatalogDeletesUploadedArtifacts();
+    testCatalogDeletesToolArtifactsByExactId();
     testArtifactServiceStreamsPublicMetadataOnly();
     testArtifactServiceDownloadsArtifactPayload();
     testArtifactServiceUploadsOperatorArtifact();

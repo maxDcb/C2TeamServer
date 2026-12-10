@@ -659,6 +659,38 @@ bool TeamServerArtifactCatalog::deleteGeneratedArtifact(const std::string& artif
 
         if (hostedIt == hostedArtifacts.end())
         {
+            TeamServerArtifactQuery toolQuery;
+            toolQuery.category = "tool";
+            const std::vector<TeamServerArtifactRecord> tools = listArtifacts(toolQuery);
+            const auto toolIt = std::find_if(tools.begin(), tools.end(),
+                [&](const TeamServerArtifactRecord& artifact)
+                {
+                    return artifact.artifactId == artifactId;
+                });
+            if (toolIt != tools.end())
+            {
+                const fs::path payloadPath = toolIt->internalPath;
+                if (!isPathWithinRoot(payloadPath, m_runtimeConfig.toolsDirectoryPath))
+                {
+                    message = "Tool artifact path is outside the tools root.";
+                    return false;
+                }
+                std::error_code toolEc;
+                const bool removed = fs::remove(payloadPath, toolEc);
+                if (toolEc)
+                {
+                    message = "Tool artifact could not be deleted: " + toolEc.message();
+                    return false;
+                }
+                if (!removed)
+                {
+                    message = "Tool artifact file was already missing.";
+                    return false;
+                }
+                message = "Tool artifact deleted.";
+                return true;
+            }
+
             TeamServerArtifactQuery uploadQuery;
             uploadQuery.category = "upload";
             uploadQuery.scope = "operator";

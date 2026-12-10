@@ -90,6 +90,24 @@ def test_generation_service_rejects_bad_request_before_rpc(tmp_path):
     assert operations.calls == []
 
 
+def test_donut_rejects_linux_generator_before_beacon_download(tmp_path):
+    class LinuxDropper:
+        @staticmethod
+        def getTargetOsExploration():
+            return "linux"
+
+    operations = FakeOperations()
+    service = LocalGenerationService(operations, [LinuxDropper], [],
+                                     lambda *_: (_ for _ in ()).throw(AssertionError("donut called")))
+    result = service.generate(_request(tmp_path, module="LinuxDropper"))
+
+    assert not result.ok
+    assert result.error.kind is GenerationErrorKind.VALIDATION
+    assert "Windows PE" in result.error.message
+    assert not any(call[0] == "binary" for call in operations.calls)
+    assert not (tmp_path / "Beacon-linux").exists()
+
+
 def test_generation_service_returns_typed_remote_and_generation_errors(tmp_path):
     operations = FakeOperations()
     service = LocalGenerationService(operations, [FakeDropper], [], lambda *_: "donut failed")

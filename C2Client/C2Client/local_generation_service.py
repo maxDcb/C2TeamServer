@@ -195,6 +195,9 @@ class LocalGenerationService:
             return _failure(GenerationErrorKind.GENERATOR, str(exc))
         if target_os not in {"windows", "linux"}:
             return _failure(GenerationErrorKind.GENERATOR, "Generator returned an unsupported target OS.")
+        if target_os != "windows" and shellcode_module is None:
+            return _failure(GenerationErrorKind.VALIDATION,
+                            "Donut accepts Windows PE inputs only; select a Linux-compatible shellcode generator.")
         try:
             binary = self.operations.get_beacon_binary(
                 request.beacon_listener_hash, target_os, arch if target_os == "windows" else "")
