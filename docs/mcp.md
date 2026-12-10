@@ -97,7 +97,7 @@ Beacon-only routing and `cancel_job` require an updated TeamServer with this pro
 
 ## Guided Workflow for an External Agent
 
-The repository skill [exploration-mcp-operator](../.agents/skills/exploration-mcp-operator/SKILL.md) describes session selection, command discovery, job tracking, and evidence reporting for an agent using the MCP tools directly. It is separate from the client-integrated assistant's skills, whose tool names differ.
+The repository skill [exploration-mcp-operator](../.agents/skills/exploration-mcp-operator/SKILL.md) describes session selection, command discovery, job tracking, and evidence reporting for an agent using the MCP tools directly. Use [job triage](../.agents/skills/exploration-mcp-job-triage/SKILL.md) for delayed or uncertain work, [restart recovery](../.agents/skills/exploration-mcp-restart-recovery/SKILL.md) for incomplete module inventory, and [deployment smoke check](../.agents/skills/exploration-mcp-deployment-smoke/SKILL.md) for a bounded end-to-end validation. These are separate from the client-integrated assistant's skills, whose tool names differ.
 
 The [scripts/mcp_operator.py](../scripts/mcp_operator.py) script provides a small JSON workflow over MCP:
 
