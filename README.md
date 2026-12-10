@@ -75,7 +75,7 @@ Install just one component, or use a local bundle:
 ```bash
 curl -fsSL https://github.com/maxDcb/C2TeamServer/releases/latest/download/install.sh | bash -s -- --server-only
 curl -fsSL https://github.com/maxDcb/C2TeamServer/releases/latest/download/install.sh | bash -s -- --client-only --hostname teamserver.example.org --ca-cert ./trust.crt
-bash install.sh --bundle ./Release.tar.gz --prefix "$HOME/.local/Exploration"
+python3 packaging/exploration_install.py install --bundle ./Release.tar.gz --prefix "$HOME/.local/Exploration"
 ```
 
 See [installation and updates](docs/install.md) for certificate options, commands and

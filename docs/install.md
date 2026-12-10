@@ -23,7 +23,8 @@ Use `--version TAG` to install a specific release, `--bundle FILE` for a local
 bundle is trusted as supplied by the operator.
 
 ```bash
-bash install.sh --bundle build/release-staging/Release --server-only
+python3 packaging/exploration_install.py install \
+  --bundle build/release-staging/Release --server-only
 ```
 
 The default prefix is `~/.local/Exploration`; use `--prefix /absolute/path` to change it.
@@ -88,6 +89,10 @@ The server is not started automatically by installation. `server start` records 
 under `server/data`; `server stop` checks that the PID still belongs to this installation.
 The client stores its connection settings in `client/config/client.env` and its local
 history and logs under `client/data`.
+
+The [local deployment skill](../.agents/skills/exploration-local-deployment/SKILL.md)
+guides an agent through installation, update, startup, and version verification on a
+Linux or WSL host with shell access. The MCP cannot install or restart its own process.
 
 An update replaces the selected application files and synchronizes the client's Python
 environment. It preserves `server/config`, `server/data`, `server/logs`,
