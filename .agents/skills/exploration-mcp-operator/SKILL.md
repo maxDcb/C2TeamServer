@@ -7,6 +7,8 @@ description: Operate the Exploration C2 TeamServer through its MCP tools when as
 
 Use the connected `c2mcp` tools for the operator's requested task. Confirm that the tools and TeamServer are reachable before planning an action around them. The MCP has no implicit selected session: identify the target by `beacon_hash`; use `listener_hash` as an optional route hint when the beacon has multiple routes. When the source checkout is available, read its `docs/mcp.md` if an operation's parameters or result need clarification. Tool schemas and live results take precedence over examples in this skill.
 
+For a complete procedure, also use [file transfer](../exploration-mcp-file-transfer/SKILL.md), [SOCKS](../exploration-mcp-socks/SKILL.md), or [child beacon](../exploration-mcp-child-beacon/SKILL.md) as appropriate.
+
 ## Choose and verify the route
 
 Call `get_service_info` first to identify the loaded MCP and connected TeamServer build. If the TeamServer identity is unavailable, record that before interpreting compatibility results.

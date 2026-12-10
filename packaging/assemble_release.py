@@ -134,7 +134,8 @@ def assemble_release(source_root: Path, build_root: Path, output_root: Path) -> 
     _build_client_bundle(source_root, build_root, output_root)
     install_root = output_root / "install"
     install_root.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(source_root / "packaging" / "exploration_install.py", install_root / "exploration.py")
+    installer = source_root / "packaging" / "exploration_install.py"
+    (install_root / "exploration.py").write_bytes(installer.read_bytes().replace(b"\r\n", b"\n"))
 
     _remove_matching(output_root, ".gitignore")
     _remove_matching(output_root, "__pycache__")

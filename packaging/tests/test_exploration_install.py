@@ -53,6 +53,9 @@ def test_server_install_and_update_preserve_state(tmp_path: Path, monkeypatch, c
     installer.install(_args(prefix, first_release))
     first_output = capsys.readouterr().out
     assert "Initial admin password (shown once):" in first_output
+    manager = prefix / "bin" / "exploration"
+    assert manager.read_bytes().startswith(b"#!/usr/bin/env python3\n")
+    assert subprocess.run([manager, "--help"], capture_output=True, check=True).returncode == 0
 
     config_path = prefix / "server" / "config" / "TeamServerConfig.json"
     credentials_path = prefix / "server" / "config" / "auth_credentials.json"

@@ -351,7 +351,13 @@ void TeamServerSocksService::run()
                     else if (c2Message.instruction() == Socks5Cmd && c2Message.cmd() == StopCmd &&
                              responseMatchesTunnel(c2Message, id))
                     {
-                        resetTunnel(i, id);
+                        if (tunnel->pendingWriteSize() == 0)
+                            resetTunnel(i, id);
+                        else
+                        {
+                            tunnel->setState(SocksState::STOP);
+                            markTunnelPending(id);
+                        }
                     }
                 }
                 else if (state == SocksState::RUN)
@@ -407,8 +413,26 @@ void TeamServerSocksService::run()
                     else if (c2Message.instruction() == Socks5Cmd && c2Message.cmd() == StopCmd &&
                              responseMatchesTunnel(c2Message, id))
                     {
-                        resetTunnel(i, id);
+                        if (tunnel->pendingWriteSize() == 0)
+                            resetTunnel(i, id);
+                        else
+                        {
+                            tunnel->setState(SocksState::STOP);
+                            markTunnelPending(id);
+                        }
                     }
+                }
+                else if (state == SocksState::STOP)
+                {
+                    const BufferedSendStatus status = tunnel->flushPending();
+                    const auto drainStarted = m_pendingTunnels.find(id);
+                    const bool drainTimedOut = drainStarted != m_pendingTunnels.end() &&
+                        std::chrono::steady_clock::now() - drainStarted->second >=
+                            std::chrono::milliseconds(SOCKS_IO_TIMEOUT_MS);
+                    if (status == BufferedSendStatus::Ready ||
+                        status == BufferedSendStatus::Error ||
+                        status == BufferedSendStatus::Overflow || drainTimedOut)
+                        resetTunnel(i, id);
                 }
             }
 

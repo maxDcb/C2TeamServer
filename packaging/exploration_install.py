@@ -459,7 +459,7 @@ def install(args: argparse.Namespace) -> None:
             bin_dir.mkdir(parents=True, exist_ok=True)
             manager = bin_dir / "exploration"
             if Path(__file__).resolve() != manager.resolve():
-                shutil.copyfile(Path(__file__), manager)
+                manager.write_bytes(Path(__file__).read_bytes().replace(b"\r\n", b"\n"))
             manager.chmod(0o755)
             user_bin = Path.home() / ".local" / "bin"
             user_bin.mkdir(parents=True, exist_ok=True)

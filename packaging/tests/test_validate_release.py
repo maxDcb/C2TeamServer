@@ -44,7 +44,7 @@ def _seed_base_release(root: Path) -> None:
     _write_file(root / "Client" / "c2client_protocol" / "__init__.py")
     _write_file(root / "Client" / "c2client_protocol" / "TeamServerApi_pb2.py")
     _write_file(root / "Client" / "c2client_protocol" / "TeamServerApi_pb2_grpc.py")
-    _write_file(root / "install" / "exploration.py")
+    _write_file(root / "install" / "exploration.py", "#!/usr/bin/env python3\n")
 
 
 def test_validate_base_release_requires_command_specs(tmp_path):
@@ -64,6 +64,15 @@ def test_validate_base_release_rejects_runtime_data_roots(tmp_path):
     (release_root / "data" / "Tools").mkdir(parents=True)
 
     with pytest.raises(validate_release.ValidationError, match="runtime/operator data"):
+        validate_release.validate_base_release(release_root)
+
+
+def test_validate_base_release_rejects_crlf_installer_shebang(tmp_path):
+    release_root = tmp_path / "Release"
+    _seed_base_release(release_root)
+    (release_root / "install" / "exploration.py").write_bytes(b"#!/usr/bin/env python3\r\n")
+
+    with pytest.raises(validate_release.ValidationError, match="Unix Python shebang"):
         validate_release.validate_base_release(release_root)
 
 

@@ -324,7 +324,10 @@ def validate_base_release(release_root: Path) -> None:
         )
     _require_non_empty_file(client_root / "c2client_protocol" / "TeamServerApi_pb2.py")
     _require_non_empty_file(client_root / "c2client_protocol" / "TeamServerApi_pb2_grpc.py")
-    _require_non_empty_file(release_root / "install" / "exploration.py")
+    installer = release_root / "install" / "exploration.py"
+    _require_non_empty_file(installer)
+    if not installer.read_bytes().startswith(b"#!/usr/bin/env python3\n"):
+        raise ValidationError(f"Installer must have a Unix Python shebang: {installer}")
 
     generated_noise = [
         path for path in release_root.rglob("*") if path.name in {".gitignore", "__pycache__"}
